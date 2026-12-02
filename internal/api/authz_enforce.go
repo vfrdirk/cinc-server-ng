@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -33,6 +34,9 @@ func (a *API) authzMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r, ok := a.authorize(w, r)
 		if ok {
+			if a.afterAuthorize != nil {
+				a.afterAuthorize(r)
+			}
 			next.ServeHTTP(w, r)
 		}
 	})
@@ -52,7 +56,22 @@ func (a *API) authorize(w http.ResponseWriter, r *http.Request) (*http.Request, 
 	if actor.IsGlobalAdmin {
 		return r, true // pivotal-style superuser bypasses ACLs
 	}
-	check, ok := classifyRequest(r.Method, r.URL.Path)
+	// A user outside the org is refused before any ACL is read, on every org
+	// route (see org_membership_gate.go).
+	r, ok = a.orgMembershipGate(w, r, actor)
+	if !ok {
+		return r, false
+	}
+	// A request no route matches gets the router's 404 or 405, as webmachine
+	// decides both before is_authorized. Classifying it anyway would run an
+	// existence check for a request that is never served and answer 404 or
+	// 403 depending on whether the object is there: an oracle for anyone the
+	// membership gate (which also lets unrouted requests through) did not
+	// stop.
+	if !a.routeMatched(r) {
+		return r, true
+	}
+	check, ok := classifyRequest(r.Method, r.URL.EscapedPath())
 	if !ok {
 		// Nothing classified this request. For a read that means the route
 		// carries no ACL restriction; for one that changes state it means
@@ -84,19 +103,21 @@ func (a *API) authorize(w http.ResponseWriter, r *http.Request) (*http.Request, 
 	org := a.store.Global()
 	if !check.global {
 		// classifyRequest only succeeds for org-scoped paths, so parts[1] is the org.
-		orgName := strings.Split(strings.Trim(r.URL.Path, "/"), "/")[1]
+		// The membership gate's lookup when it made one, so the gate, this
+		// check and the handler all judge one answer (org_resolution.go).
 		var err error
-		org, ok, err = a.store.Org(orgName)
+		r, org, ok, err = a.lookupOrg(r, PathSegments(r.URL.EscapedPath())[1])
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return r, false
 		}
 		if !ok {
-			return r, true // unknown org: let the handler emit its own 404
+			// Unknown org: the handler answers 404 from the recorded lookup.
+			return r, true
 		}
 	}
 	if check.existColl != "" {
-		raw, ok, err := org.Get(check.existColl, check.existKey)
+		raw, ok, err := org.View(check.existColl, check.existKey)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return r, false
@@ -108,6 +129,17 @@ func (a *API) authorize(w http.ResponseWriter, r *http.Request) (*http.Request, 
 		// Hand the bytes forward so a read handler need not fetch them again.
 		r = withPreread(r, org.Name(), check.existColl, check.existKey, raw)
 	}
+	for _, e := range check.alsoExist {
+		ok, err := aclObjectExists(org, e.typ, e.name)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return r, false
+		}
+		if !ok {
+			writeError(w, http.StatusNotFound, e.msg)
+			return r, false
+		}
+	}
 	if check.aclEndpoint {
 		ok, err := aclObjectExists(org, check.aclType, check.aclName)
 		if err != nil {
@@ -115,18 +147,25 @@ func (a *API) authorize(w http.ResponseWriter, r *http.Request) (*http.Request, 
 			return r, false
 		}
 		if !ok {
-			writeError(w, http.StatusNotFound, "Cannot find "+check.aclType+" "+check.aclName)
+			writeError(w, http.StatusNotFound, aclNotFoundMessage(check.aclType, check.aclName))
 			return r, false
 		}
 	}
-	allowed, err := a.actorAllowed(org, actor, check.aclType, check.aclName, check.perm)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return r, false
-	}
-	if !allowed {
-		writeError(w, http.StatusForbidden, "missing "+check.perm+" permission")
-		return r, false
+	for c := check; c != nil; c = c.also {
+		typ, name, perm, err := effectivePerm(org, c)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return r, false
+		}
+		allowed, err := a.actorAllowed(org, actor, typ, name, perm)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return r, false
+		}
+		if !allowed {
+			writeError(w, http.StatusForbidden, "missing "+perm+" permission")
+			return r, false
+		}
 	}
 	return r, true
 }
@@ -160,6 +199,45 @@ type authzCheck struct {
 	// object's storage varies by type, so aclObjectExists checks it rather than
 	// existColl.
 	aclEndpoint bool
+	// createIn is erchef's create_in_container: when the aclType/aclName
+	// object doesn't exist yet, the request needs create on this container
+	// rather than perm on the object. It is how a container's ACL decides who
+	// may make a new cookbook, cookbook artifact, policy or policy group.
+	createIn string
+	// versionKey narrows createIn's existence test to one version, the
+	// "<name>/<version>" key in the aclType collection: every new cookbook
+	// artifact identifier is a creation, even of a name that has others.
+	versionKey string
+	// also is a further check the request must pass as well: erchef checks a
+	// push to a policy group on both the policy and the group.
+	also *authzCheck
+	// alsoExist are further objects that must exist, in order, after
+	// existColl and before any permission is checked: a missing one is a 404
+	// with its msg.
+	alsoExist []existence
+}
+
+// existence names an object (in aclObjectExists terms) that a request needs,
+// and the 404 message to give when it is missing.
+type existence struct{ typ, name, msg string }
+
+// effectivePerm is the ACL and permission a check is decided on: the object's,
+// or, for a createIn check on an object that doesn't exist yet, create on the
+// container.
+func effectivePerm(org *store.Org, c *authzCheck) (typ, name, perm string, err error) {
+	if c.createIn == "" {
+		return c.aclType, c.aclName, c.perm, nil
+	}
+	var exists bool
+	if c.versionKey != "" {
+		_, exists, err = org.Get(c.aclType, c.aclName+"/"+c.versionKey)
+	} else {
+		exists, err = aclObjectExists(org, c.aclType, c.aclName)
+	}
+	if err != nil || exists {
+		return c.aclType, c.aclName, c.perm, err
+	}
+	return "containers", c.createIn, "create", nil
 }
 
 // enforceSegs are the generic object collections whose container ACL governs
@@ -177,12 +255,32 @@ var existenceSegs = map[string]bool{
 	"clients": true, "groups": true, "containers": true,
 }
 
+// PathSegments splits an escaped request path (r.URL.EscapedPath()) into its
+// segments the way http.ServeMux does when it routes: on the escaped "/" only,
+// then unescaping each segment (one that isn't valid escaping stays as sent).
+// So "/nodes/sec%2Fret" is two segments, the second "sec/ret", exactly the
+// {name} the node handler is given. Anything that decides authorization or
+// authentication from the path must split it this way: splitting the decoded
+// r.URL.Path instead reads that request as "/nodes/sec/ret", a route that
+// doesn't exist, and the decision is made about a different request from the
+// one that is then served.
+func PathSegments(escapedPath string) []string {
+	parts := strings.Split(strings.Trim(escapedPath, "/"), "/")
+	for i, p := range parts {
+		if u, err := url.PathUnescape(p); err == nil {
+			parts[i] = u
+		}
+	}
+	return parts
+}
+
 // classifyRequest maps a request to the authorization it requires, or reports
 // ok=false for requests that carry no ACL restriction (search, the authenticate
-// endpoints, sandbox/file uploads, association management, and server-global
-// routes), which are allowed through unchanged.
+// endpoints, file-store transfers, association management, and server-global
+// routes), which are allowed through unchanged. path is the escaped request
+// path, split as the router splits it (PathSegments).
 func classifyRequest(method, path string) (*authzCheck, bool) {
-	parts := strings.Split(strings.Trim(path, "/"), "/")
+	parts := PathSegments(path)
 	if len(parts) >= 1 && parts[0] == "users" {
 		return classifyUsers(method, parts[1:])
 	}
@@ -196,12 +294,21 @@ func classifyRequest(method, path string) (*authzCheck, bool) {
 		}
 		return &authzCheck{superuserOnly: true, perm: perm}, true
 	}
-	// Provisioning an organization is a server-level operation, so it is
-	// superuser-only. Listing them stays open: it exposes only names, which a
-	// caller can already enumerate via /users/{user}/organizations.
+	// Provisioning an organization is a server-level operation: the superuser
+	// and, as a cinc-server-ng extension, members of server-admins. On Chef
+	// Infra Server only the superuser may; here a server-admin may too, so a
+	// human operator can stand up an org without holding pivotal's key (the
+	// handler makes such a creator an admin of the org, see
+	// createOrganization). Listing every org is held to the same actors: on
+	// Chef Infra Server it needs read on the global organizations container,
+	// which only the superuser holds, and the list names every tenant on the
+	// server. Any user learns its own orgs from /users/{name}/organizations.
 	if len(parts) == 1 && parts[0] == "organizations" {
-		if method == http.MethodPost {
-			return &authzCheck{superuserOnly: true, perm: "create"}, true
+		switch method {
+		case http.MethodPost:
+			return &authzCheck{superuserOnly: true, perm: "create", serverAdmins: true}, true
+		case http.MethodGet, http.MethodHead:
+			return &authzCheck{superuserOnly: true, perm: "read", serverAdmins: true}, true
 		}
 		return nil, false
 	}
@@ -214,16 +321,11 @@ func classifyRequest(method, path string) (*authzCheck, bool) {
 	// ACL endpoints (/.../_acl[/{perm}]) require grant on the target object.
 	// The org's own ACL is at /organizations/{org}/organizations/_acl, erchef's
 	// path.
-	if i := slices.Index(rest, "_acl"); i >= 0 {
-		switch obj := rest[:i]; len(obj) {
-		case 1:
-			if obj[0] == "organizations" {
-				return &authzCheck{aclType: "organizations", aclName: org, perm: "grant"}, true
-			}
-		case 2:
-			return &authzCheck{aclType: obj[0], aclName: obj[1], perm: "grant", aclEndpoint: true}, true
+	if typ, name, ok := aclRouteTarget(rest); ok {
+		if typ == "organizations" {
+			return &authzCheck{aclType: "organizations", aclName: org, perm: "grant"}, true
 		}
-		return nil, false
+		return &authzCheck{aclType: typ, aclName: name, perm: "grant", aclEndpoint: true}, true
 	}
 
 	if len(rest) == 0 { // /organizations/{org}
@@ -250,8 +352,46 @@ func classifyRequest(method, path string) (*authzCheck, bool) {
 		return classifyCookbook(method, seg, rest, read)
 	case seg == "users" || seg == "association_requests":
 		return classifyOrgMembership(method, org, rest)
+	case seg == "universe" && len(rest) == 1 && read:
+		// chef_wm_universe: read on the cookbooks container.
+		return &authzCheck{aclType: "containers", aclName: "cookbooks", perm: "read"}, true
+	case seg == "sandboxes":
+		return classifySandbox(method, rest)
 	case enforceSegs[seg]:
 		return classifyGeneric(method, seg, rest, read)
+	}
+	return nil, false
+}
+
+// aclRouteTarget reports whether rest (the path after /organizations/{org})
+// has the shape of a registered ACL route (registerACLRoutes) and, if so, the
+// type and name of the object whose ACL it addresses ("organizations" for the
+// org's own). "_acl" counts only where those routes put it: anywhere else it
+// is an ordinary segment, such as the name of a node, data bag or cookbook
+// called "_acl", and the request is classified as the route it matches. A
+// type without ACL routes is never an ACL endpoint, so a path segment is
+// never looked up as an arbitrary store collection.
+func aclRouteTarget(rest []string) (typ, name string, ok bool) {
+	if (len(rest) == 2 || len(rest) == 3) && rest[0] == "organizations" && rest[1] == "_acl" {
+		return "organizations", "", true
+	}
+	if (len(rest) == 3 || len(rest) == 4) && rest[2] == "_acl" && slices.Contains(aclObjectTypes, rest[0]) {
+		return rest[0], rest[1], true
+	}
+	return "", "", false
+}
+
+// classifySandbox gates the cookbook-upload handshake. The file is stored
+// when it is uploaded, before any cookbook write, so the sandbox that issues
+// the upload URL must be authorized itself. erchef treats announcing
+// (POST /sandboxes, {create_in_container, sandbox} in chef_wm_sandboxes) and
+// committing (PUT /sandboxes/<id>, {container, sandbox, create} in
+// chef_wm_named_sandbox) as two halves of one operation and checks create on
+// the sandboxes container for both. The default container ACL grants that to
+// admins and users only, so no client, the validator included, can upload.
+func classifySandbox(method string, rest []string) (*authzCheck, bool) {
+	if (method == http.MethodPost && len(rest) == 1) || (method == http.MethodPut && len(rest) == 2) {
+		return &authzCheck{aclType: "containers", aclName: "sandboxes", perm: "create"}, true
 	}
 	return nil, false
 }
@@ -268,8 +408,8 @@ func classifyRequest(method, path string) (*authzCheck, bool) {
 //     (see fallbackACL). A user may always remove themself.
 //
 // Any other write to these paths is held to update on the organization too,
-// rather than left unclassified. The read routes are left to the handler's own
-// membership check (orgViewAllowed).
+// rather than left unclassified. The read routes need only membership, which
+// the org membership gate has already checked.
 func classifyOrgMembership(method, org string, rest []string) (*authzCheck, bool) {
 	switch method {
 	case http.MethodPost, http.MethodPut, http.MethodDelete:
@@ -322,6 +462,16 @@ func classifyUsers(method string, rest []string) (*authzCheck, bool) {
 	if rest[1] == "_acl" {
 		return &authzCheck{global: true, aclType: "users", aclName: rest[0], perm: "grant", aclEndpoint: true}, true
 	}
+	// /users/{name}/organizations — erchef serves it from the named-user
+	// resource with the same check as GET /users/{name}, so which orgs a user
+	// belongs to is the user's (and the superuser's) to read.
+	if rest[1] == "organizations" && len(rest) == 2 {
+		if method != http.MethodGet && method != http.MethodHead {
+			return nil, false
+		}
+		return &authzCheck{superuserOnly: true, perm: "read", allowSelf: rest[0],
+			serverAdmins: true, serverAdminTarget: rest[0]}, true
+	}
 	// /users/{name}/keys[/{key}] — a user's public_key is the credential the
 	// auth layer verifies against, so rewriting it is an account takeover.
 	// Gated like the user record itself: superuser-only, except that a user may
@@ -364,9 +514,17 @@ func classifyGeneric(method, seg string, rest []string, read bool) (*authzCheck,
 		if !ok {
 			return nil, false
 		}
+		// A default container holds the ACL every create in the org is
+		// checked against, and deleting it drops that ACL. erchef lets anyone
+		// with delete on it do so (the org policy gives the users group delete
+		// on clients, nodes, cookbooks and more), which breaks the org; here
+		// only the superuser may.
+		if seg == "containers" && method == http.MethodDelete && slices.Contains(defaultContainers, name) {
+			return &authzCheck{superuserOnly: true, perm: perm}, true
+		}
 		c := &authzCheck{aclType: seg, aclName: name, perm: perm}
 		if existenceSegs[seg] {
-			c.existColl, c.existKey, c.existMsg = seg, name, "Cannot find "+seg+" "+name
+			c.existColl, c.existKey, c.existMsg = seg, name, notFoundMessage(seg, name)
 		}
 		return c, true
 	}
@@ -389,6 +547,9 @@ func classifySubResource(method, seg string, rest []string) (*authzCheck, bool) 
 	if len(rest) < 3 {
 		return nil, false
 	}
+	if check, ok := classifyEnvRoleRead(method, seg, rest); ok {
+		return check, true
+	}
 	name, sub := rest[1], rest[2]
 	read := method == http.MethodGet || method == http.MethodHead
 
@@ -403,15 +564,92 @@ func classifySubResource(method, seg string, rest []string) (*authzCheck, bool) 
 			perm = "delete"
 		}
 	case seg == "policy_groups" && sub == "policies":
-		// Removing a policy from a group edits the group, not the policy.
 		perm = "update"
+		if method == http.MethodDelete {
+			perm = "delete"
+		}
 	default:
 		return nil, false
 	}
 	if read {
 		perm = "read"
 	}
-	return &authzCheck{aclType: seg, aclName: name, perm: perm}, true
+	check := &authzCheck{aclType: seg, aclName: name, perm: perm}
+	switch {
+	case seg == "policies" && sub == "revisions" && method == http.MethodPost:
+		// The first revision creates the policy
+		// (oc_chef_wm_named_policy_revisions).
+		check.createIn = "policies"
+	case seg == "policy_groups" && sub == "policies" && method == http.MethodPut && len(rest) >= 4:
+		// A push may create the group, the policy or both, and is checked on
+		// each (oc_chef_wm_policy_group_policy_rev:prereq_object_permission).
+		check.createIn = "policy_groups"
+		check.also = &authzCheck{aclType: "policies", aclName: rest[3], perm: "update", createIn: "policies"}
+	case seg == "policy_groups" && sub == "policies" && len(rest) >= 4:
+		// Reading or removing a policy in a group is checked on the policy as
+		// well, for the same permission (policy_permissions_objects), so the
+		// group's ACL does not open up a revision the policy's ACL withholds.
+		check.also = &authzCheck{aclType: "policies", aclName: rest[3], perm: perm}
+	}
+	return check, true
+}
+
+// classifyEnvRoleRead gates the read-only routes nested under an environment
+// or a role, each the way the erchef resource serving it does (see
+// priv/dispatch.conf for which one that is):
+//
+//   - environments/{e}/cookbook_versions, the depsolver (chef_wm_depsolver):
+//     read on the cookbooks container and on the environment. It answers a
+//     POST, which carries the run list. The handler then checks read on
+//     every cookbook in the solution (envCookbookVersions).
+//   - environments/{e}/cookbooks[/{c}] (chef_wm_environment_cookbooks) and
+//     environments/{e}/recipes (chef_wm_environment_recipes): read on the
+//     environment. The named cookbook must exist, in any version.
+//   - environments/{e}/nodes (chef_wm_nodes): read on the nodes container.
+//     The environment's existence is the handler's, after authorization.
+//   - environments/{e}/roles/{r} and roles/{r}/environments/{e}
+//     (chef_wm_environment_roles), roles/{r}/environments (chef_wm_named_role):
+//     read on the role, which must exist, and then so must the environment.
+func classifyEnvRoleRead(method, seg string, rest []string) (*authzCheck, bool) {
+	read := method == http.MethodGet || method == http.MethodHead
+	name, sub := rest[1], rest[2]
+	envExist := func(env string) (string, string, string) {
+		return "environments", env, "Cannot find environment " + env
+	}
+	roleCheck := func(role, env string) *authzCheck {
+		c := &authzCheck{aclType: "roles", aclName: role, perm: "read",
+			existColl: "roles", existKey: role, existMsg: "Cannot find role " + role}
+		if env != "" {
+			typ, key, msg := envExist(env)
+			c.alsoExist = []existence{{typ, key, msg}}
+		}
+		return c
+	}
+	switch {
+	case seg == "environments" && sub == "cookbook_versions" && len(rest) == 3 && method == http.MethodPost:
+		c := &authzCheck{aclType: "containers", aclName: "cookbooks", perm: "read",
+			also: &authzCheck{aclType: "environments", aclName: name, perm: "read"}}
+		c.existColl, c.existKey, c.existMsg = envExist(name)
+		return c, true
+	case !read:
+		return nil, false
+	case seg == "environments" && (sub == "cookbooks" && len(rest) <= 4 || sub == "recipes" && len(rest) == 3):
+		c := &authzCheck{aclType: "environments", aclName: name, perm: "read"}
+		c.existColl, c.existKey, c.existMsg = envExist(name)
+		if len(rest) == 4 {
+			c.alsoExist = []existence{{"cookbooks", rest[3], "Cannot find a cookbook named " + rest[3]}}
+		}
+		return c, true
+	case seg == "environments" && sub == "nodes" && len(rest) == 3:
+		return &authzCheck{aclType: "containers", aclName: "nodes", perm: "read"}, true
+	case seg == "environments" && sub == "roles" && len(rest) == 4:
+		return roleCheck(rest[3], name), true
+	case seg == "roles" && sub == "environments" && len(rest) == 4:
+		return roleCheck(name, rest[3]), true
+	case seg == "roles" && sub == "environments" && len(rest) == 3:
+		return roleCheck(name, ""), true
+	}
+	return nil, false
 }
 
 // classifyCookbook handles cookbooks and cookbook_artifacts, which are
@@ -437,7 +675,17 @@ func classifyCookbook(method, seg string, rest []string, read bool) (*authzCheck
 		if !ok {
 			return nil, false
 		}
-		return &authzCheck{aclType: seg, aclName: name, perm: perm}, true
+		check := &authzCheck{aclType: seg, aclName: name, perm: perm}
+		if method == http.MethodPut {
+			// Uploading a cookbook nobody has uploaded before, or any new
+			// artifact identifier, is a creation (chef_wm_cookbook_version,
+			// oc_chef_wm_named_cookbook_artifact_version).
+			check.createIn = seg
+			if seg == "cookbook_artifacts" {
+				check.versionKey = rest[2]
+			}
+		}
+		return check, true
 	}
 	return nil, false
 }
@@ -446,9 +694,6 @@ func classifyCookbook(method, seg string, rest []string, read bool) (*authzCheck
 // The "data" container governs the collection; the bag's existence (not the
 // item's) is what the middleware checks before authorizing item operations.
 func classifyDataBag(method string, rest []string, read bool) (*authzCheck, bool) {
-	bagExist := func(bag string) (string, string, string) {
-		return dataBagsColl, bag, "Cannot find data bag " + bag
-	}
 	switch len(rest) {
 	case 1:
 		switch {
@@ -464,7 +709,7 @@ func classifyDataBag(method string, rest []string, read bool) (*authzCheck, bool
 			return nil, false
 		}
 		c := &authzCheck{aclType: "data", aclName: bag, perm: perm}
-		c.existColl, c.existKey, c.existMsg = bagExist(bag)
+		c.existColl, c.existKey, c.existMsg = dataBagsColl, bag, dataBagNotFoundMessage(method, bag)
 		return c, true
 	case 3:
 		bag := rest[1]
@@ -473,7 +718,7 @@ func classifyDataBag(method string, rest []string, read bool) (*authzCheck, bool
 			return nil, false
 		}
 		c := &authzCheck{aclType: "data", aclName: bag, perm: perm}
-		c.existColl, c.existKey, c.existMsg = bagExist(bag)
+		c.existColl, c.existKey, c.existMsg = dataBagsColl, bag, dataBagItemNotFoundMessage(method, bag, rest[2])
 		return c, true
 	}
 	return nil, false

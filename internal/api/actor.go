@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/cinc-project/cinc-server-ng/internal/auth"
+	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
 
@@ -39,6 +42,7 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "invalid JSON body")
 			return
 		}
+		dropCaseVariants(obj, keyField)
 		name, _ := obj["name"].(string)
 		if name == "" {
 			// users may use "username" as the identity field
@@ -64,6 +68,9 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, invalidPublicKeyMessage)
 			return
 		}
+		if a.refuseSameNameKey(w, segment, name, bodyPublicKey(obj)) {
+			return
+		}
 		// From API v1 on, a new actor gets a key only when the request asks for
 		// one: create_key generates a pair, a public_key is stored as given, and
 		// with neither the actor is created with no key at all, as erchef does
@@ -80,6 +87,22 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 		// The flag is a request, never part of the actor.
 		delete(obj, "create_key")
 
+		// erchef refuses a validator's request to create another validator
+		// (oc_chef_wm_base:create_in_container), after the body is validated.
+		if a.enforceACL && segment == "clients" && obj["validator"] == true {
+			if actor, ok := actorFromContext(r.Context()); ok && actor.IsClient {
+				validator, err := isValidatorClient(org, actor.Name)
+				if err != nil {
+					writeError(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+				if validator {
+					writeError(w, http.StatusForbidden, "missing create permission")
+					return
+				}
+			}
+		}
+
 		resp := map[string]any{
 			"uri": objectURL(r, orgSegment(r), segment, name),
 		}
@@ -92,7 +115,17 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 		if pub != "" {
 			obj["public_key"] = pub
 		} else if !v1 || createKey {
-			key, err := auth.GenerateKey()
+			// Generating the pair is the expensive part, so a name already
+			// taken is refused first, with the answer the create would give.
+			// The create checks again: this only spares the work.
+			if _, exists, err := org.View(segment, name); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			} else if exists {
+				writeError(w, http.StatusConflict, "Object already exists")
+				return
+			}
+			key, err := a.newKey(r.Context())
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, "key generation failed")
 				return
@@ -113,11 +146,12 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 			}
 		}
 		// The private key is never persisted; the public key lives top-level on
-		// the stored actor, and a password is stashed out-of-band (for
+		// the stored actor, and a password is kept out-of-band (for
 		// authenticate_user). Strip the transient/nested fields.
 		delete(obj, "chef_key")
 		delete(obj, "private_key")
-		if _, err := StashPassword(org, name, obj); err != nil {
+		password, err := takePassword(obj)
+		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -126,9 +160,50 @@ func (a *API) createActor(segment string, scope scopeFunc) http.HandlerFunc {
 		// Shared, from creating the actor through its membership row, so a
 		// concurrent delete of the actor cannot run in between and leave the
 		// row behind (see groupmembers.go).
-		a.membership.RLock()
-		defer a.membership.RUnlock()
-		if err := org.Create(segment, name, raw); errors.Is(err, store.ErrConflict) {
+		unlock := a.membership.RLock(org.Name())
+		defer unlock()
+		// Keys authenticate by actor name, so key rows left under this name
+		// with no actor (by an older version, or a state directory) would
+		// pass to the new actor. Deleting an actor removes its keys, and a
+		// key write needs its actor to exist, so while this lock is held no
+		// new leftover can appear: one found now is all there is.
+		leftoverKeys, err := org.Keys(keysColl(segment, name))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if password == nil && segment != "users" && len(leftoverKeys) == 0 {
+			// The common case (every client registration): a single write.
+			err = org.Create(segment, name, raw)
+		} else {
+			// A user's password is stored, and leftover keys dropped, in the
+			// create's transaction: a create refused because the actor exists
+			// must not replace that actor's password or take its keys. A user
+			// created without a password (externally authenticated) clears
+			// any row left under its name, which would otherwise let a former
+			// holder of the name log in as it.
+			err = a.store.Tx(func(tx *store.Store) error {
+				scoped, err := txScope(tx, org)
+				if err != nil {
+					return err
+				}
+				if err := scoped.As(actorID(r)).Create(segment, name, raw); err != nil {
+					return err
+				}
+				if err := deleteActorKeys(scoped, segment, name); err != nil {
+					return err
+				}
+				if password == nil {
+					if segment != "users" {
+						return nil
+					}
+					_, _, err := scoped.Delete(PasswordsCollection, name)
+					return err
+				}
+				return scoped.Put(PasswordsCollection, name, password)
+			})
+		}
+		if errors.Is(err, store.ErrConflict) {
 			writeError(w, http.StatusConflict, "Object already exists")
 			return
 		} else if err != nil {
@@ -253,6 +328,9 @@ func preservePrivilege(r *http.Request, org *store.Org, segment, name string, ob
 	if segment != "users" {
 		return nil
 	}
+	// A member named like the flag in another case is not the flag; drop it,
+	// so nothing that reads the record loosely can take it for one.
+	dropCaseVariants(obj, adminField)
 	actor, ok := actorFromContext(r.Context())
 	if !ok || actor.IsGlobalAdmin {
 		return nil
@@ -269,6 +347,63 @@ func preservePrivilege(r *http.Request, org *store.Org, segment, name string, ob
 	return nil
 }
 
+// validatorField is a client's validator flag (see isValidatorClient).
+const validatorField = "validator"
+
+// preserveValidatorFlag keeps a client update from changing the client's
+// validator flag unless the caller is an org admin or the superuser.
+//
+// An update that omits the flag keeps the stored one, as erchef's
+// chef_client:set_values_from_current_client does. erchef lets anyone with
+// update on a client set the flag, and every client holds update on itself,
+// so there a client may clear or set its own. Here that is refused: under
+// enforcement the stored value is carried forward for anyone outside the org's
+// admins group, who may still set and clear it as on erchef. The flag decides
+// which clients a creator holds nothing on (writeCreatorACL) and who may not
+// create a validator, so it is not the client's to change. Without enforcement
+// or an authenticated actor every caller may change it, as every caller may
+// change everything else.
+func (a *API) preserveValidatorFlag(r *http.Request, org *store.Org, name string, obj map[string]any) error {
+	// Read as isValidatorClient reads it, so the value carried forward is the
+	// one the flag checks see.
+	var stored any
+	raw, ok, err := org.Get("clients", name)
+	if err != nil {
+		return err
+	}
+	if ok {
+		if doc, err := chefjson.DecodeObject(raw); err == nil {
+			stored = doc[validatorField]
+		}
+	}
+	if _, ok := obj[validatorField]; !ok {
+		if stored != nil {
+			obj[validatorField] = stored
+		}
+		return nil
+	}
+	if !a.enforceACL {
+		return nil
+	}
+	actor, ok := actorFromContext(r.Context())
+	if !ok || actor.IsGlobalAdmin {
+		return nil
+	}
+	groups, err := a.actorGroups(org, actor)
+	if err != nil {
+		return err
+	}
+	if groups["admins"] {
+		return nil
+	}
+	if stored == nil {
+		delete(obj, validatorField)
+		return nil
+	}
+	obj[validatorField] = stored
+	return nil
+}
+
 // storedField returns one field of an actor's stored record, or nil when the
 // actor or the field is absent.
 func storedField(org *store.Org, segment, name, field string) (any, error) {
@@ -279,11 +414,30 @@ func storedField(org *store.Org, segment, name, field string) (any, error) {
 	if !ok {
 		return nil, nil
 	}
-	var prev map[string]any
-	if json.Unmarshal(raw, &prev) != nil {
+	// Exact names, first member wins: the reading the authentication layer
+	// gives the same record (server/auth.go).
+	prev, err := chefjson.DecodeObject(raw)
+	if err != nil {
 		return nil, nil
 	}
 	return prev[field], nil
+}
+
+// keyField is the member of an actor record that holds its default public key,
+// which the authentication layer reads back to verify the actor's requests.
+const keyField = "public_key"
+
+// dropCaseVariants removes every member of obj whose name equals field apart
+// from case. The record's own field is read by its exact name, as erchef reads
+// it, so a variant is inert; it is dropped from request bodies anyway, so a
+// security field can never be stored under a name a case-insensitive reader
+// would take for it.
+func dropCaseVariants(obj map[string]any, field string) {
+	for k := range obj {
+		if k != field && strings.EqualFold(k, field) {
+			delete(obj, k)
+		}
+	}
 }
 
 func (a *API) scopedList(segment string, scope scopeFunc) http.HandlerFunc {
@@ -364,7 +518,7 @@ func (a *API) scopedGet(segment string, scope scopeFunc) http.HandlerFunc {
 			return
 		}
 		if !ok {
-			writeError(w, http.StatusNotFound, "Cannot find "+segment+" "+r.PathValue("name"))
+			writeError(w, http.StatusNotFound, notFoundMessage(segment, r.PathValue("name")))
 			return
 		}
 		writeRaw(w, http.StatusOK, enveloped(segment, orgSegment(r), actorView(r, raw)))
@@ -398,7 +552,7 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 			return
 		}
 		name := r.PathValue("name")
-		if !exists(w, r, org, segment, name, "Cannot find "+segment+" "+name) {
+		if !exists(w, r, org, segment, name, notFoundMessage(segment, name)) {
 			return
 		}
 		var obj map[string]any
@@ -406,6 +560,7 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "invalid JSON body")
 			return
 		}
+		dropCaseVariants(obj, keyField)
 		if requestAPIVersion(r) >= 1 {
 			if msg := updateKeyFieldsError(obj); msg != "" {
 				writeError(w, http.StatusBadRequest, msg)
@@ -414,9 +569,25 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 			// erchef reads only a top-level public_key, which is refused
 			// above; a nested one is not a key change at v1 either.
 			delete(obj, "chef_key")
+		} else if pub := bodyPublicKey(obj); pub != "" && !validPublicKey(pub) {
+			// At v0 the body may replace the default key, which is checked
+			// as on create (chef_key_base:validate_public_key_fields).
+			writeError(w, http.StatusBadRequest, invalidPublicKeyMessage)
+			return
 		}
 		// create_key is a request, never part of the actor.
 		delete(obj, "create_key")
+		// newName is the name the body gives the actor; a different one from
+		// the path renames it (see rename.go).
+		newName := name
+		if segment == "clients" {
+			dest, msg := clientDestinationName(obj, name)
+			if msg != "" {
+				writeError(w, http.StatusBadRequest, msg)
+				return
+			}
+			newName = dest
+		}
 		// A user update is validated like erchef's, then merged into the stored
 		// record rather than replacing it: a field the body omits keeps its
 		// value, and only an explicit null removes one.
@@ -430,8 +601,34 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 				writeError(w, http.StatusBadRequest, msg)
 				return
 			}
+			// erchef's chef_user:username_from_ejson: "name", then
+			// "username". An update that gives neither keeps the name.
+			if n, ok := userNameField(obj); ok {
+				newName, _ = n.(string)
+			}
 			lowerEmail(obj)
 			obj = mergeUser(stored, obj)
+			obj["username"] = newName
+		}
+		rename := newName != name
+		// Deliberately unlike erchef, which refers to the validator by authz
+		// id: here code finds it by the name "<org>-validator". A new client
+		// gets the clients container's ACL less that name (creationACL), so a
+		// renamed validator, which the container still grants create, would
+		// be written into the ACL of every client created afterwards; and the
+		// org ACL upgrade (UpgradeOrgACLs) matches the validator by name.
+		if rename && segment == "clients" && name == org.Name()+"-validator" {
+			writeError(w, http.StatusBadRequest, "Cannot rename the validator client '"+name+"'")
+			return
+		}
+		if rename {
+			if _, ok, err := org.Get(segment, newName); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			} else if ok {
+				writeRenameConflict(w, segment, newName)
+				return
+			}
 		}
 		// At API v0, "private_key": true asks the server to regenerate the
 		// actor's default key and return the new private key: what `knife
@@ -446,7 +643,7 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 		pub := bodyPublicKey(obj)
 		var privateKey string
 		if regenerate {
-			key, err := auth.GenerateKey()
+			key, err := a.newKey(r.Context())
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, "key generation failed")
 				return
@@ -457,15 +654,33 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 				return
 			}
 			pub, privateKey = string(pubPEM), string(auth.EncodePrivateKeyPEM(key))
+		} else if a.refuseSameNameKey(w, segment, newName, pub) {
+			return
 		}
-		if pub != "" {
-			// The body's key replaces the default key, which may be a row the
-			// keys API stored rather than the actor's own public_key.
-			if err := setStoredDefaultPublicKey(org, segment, name, pub); err != nil {
+		// A rename takes the actor's keys to the new name, where they must
+		// not be another same-named actor's (see samename_keys.go).
+		if rename {
+			held, err := actorKeyPEMs(org, segment, name)
+			if err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
-		} else {
+			if a.refuseSameNameKey(w, segment, newName, held...) {
+				return
+			}
+		}
+		// rotateDefault: the body's key replaces the default key, which may be
+		// a row the keys API stored rather than the actor's own public_key. It
+		// is written with the record, below.
+		rotateDefault := false
+		switch {
+		case rename && segment == "clients":
+			// A renamed client keeps a default key only when this update
+			// gives it one (see rename.go); the move drops a stored default
+			// row.
+		case pub != "":
+			rotateDefault = true
+		default:
 			stored, err := storedPublicKey(org, segment, name)
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
@@ -474,6 +689,7 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 			pub = stored
 		}
 		delete(obj, "chef_key")
+		delete(obj, "public_key")
 		if pub != "" {
 			obj["public_key"] = pub
 		}
@@ -481,23 +697,186 @@ func (a *API) scopedPut(segment string, scope scopeFunc) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		if _, err := StashPassword(org, name, obj); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+		if segment == "clients" {
+			if err := a.preserveValidatorFlag(r, org, name, obj); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+		status := http.StatusOK
+		var raw []byte
+		if rename {
+			// The move rewrites group membership, so it is ordered against
+			// revocations like any membership write (see groupmembers.go).
+			unlock := a.membership.Lock(org.Name())
+			// Recheck under the lock: a racing rename onto the same name
+			// passed the check above too, and the loser should be refused
+			// here rather than by a failed transaction.
+			_, taken, err := org.Get(segment, newName)
+			switch {
+			case err != nil:
+			case taken:
+				err = store.ErrConflict
+			case segment == "users":
+				if rotateDefault {
+					// Before the move, which takes the row along.
+					if err = setStoredDefaultPublicKey(org, segment, name, pub); err != nil {
+						break
+					}
+				}
+				// The password is stored under the new name, in the move.
+				raw = mustEncode(withoutPassword(obj))
+				err = a.renameUser(r, name, newName, raw, obj)
+			default:
+				raw = mustEncode(obj)
+				err = a.renameClient(r, org, name, newName, raw)
+			}
+			unlock()
+			if errors.Is(err, store.ErrConflict) {
+				writeRenameConflict(w, segment, newName)
+				return
+			} else if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			status = renamedLocation(w, objectURL(r, orgSegment(r), segment, newName))
+		} else {
+			password, err := takePassword(obj)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			raw = mustEncode(obj)
+			// The record and its password are written together, so an
+			// update that fails changes neither.
+			write := func() error { return org.Put(segment, name, raw) }
+			if password != nil {
+				write = func() error {
+					return a.store.Tx(func(tx *store.Store) error {
+						scoped, err := txScope(tx, org)
+						if err != nil {
+							return err
+						}
+						if err := scoped.As(actorID(r)).Put(segment, name, raw); err != nil {
+							return err
+						}
+						return scoped.Put(PasswordsCollection, name, password)
+					})
+				}
+			}
+			// Shared, from rechecking that the actor exists through the
+			// writes, so a delete of the actor landing since the check at the
+			// top (a regenerated key takes a while) is not undone by
+			// re-creating its record.
+			unlock := a.membership.RLock(org.Name())
+			ok, err := func() (bool, error) {
+				defer unlock()
+				if _, ok, err := org.Get(segment, name); err != nil || !ok {
+					return ok, err
+				}
+				if rotateDefault {
+					if err := setStoredDefaultPublicKey(org, segment, name, pub); err != nil {
+						return true, err
+					}
+				}
+				return true, write()
+			}()
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			} else if !ok {
+				writeError(w, http.StatusNotFound, notFoundMessage(segment, name))
+				return
+			}
+		}
+		if segment == "users" {
+			// erchef answers a user update with the user's URI, plus a
+			// generated private key, and not the user
+			// (oc_chef_wm_named_user:finalize_update_body, kept for
+			// opscode-account's clients). Clients echo the object.
+			resp := map[string]any{"uri": objectURL(r, orgSegment(r), segment, newName)}
+			if privateKey != "" {
+				resp["private_key"] = privateKey
+			}
+			writeJSON(w, status, resp)
 			return
 		}
-		raw := mustEncode(obj)
-		if err := org.Put(segment, name, raw); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+		if segment == "users" {
+			// erchef answers a user update with the user's URI, plus a
+			// generated private key, and not the user
+			// (oc_chef_wm_named_user:finalize_update_body, kept for
+			// opscode-account's clients). Clients echo the object.
+			resp := map[string]any{"uri": objectURL(r, orgSegment(r), segment, name)}
+			if privateKey != "" {
+				resp["private_key"] = privateKey
+			}
+			writeJSON(w, http.StatusOK, resp)
 			return
 		}
 		if privateKey != "" {
 			// The private key is returned once and never stored.
 			obj["private_key"] = privateKey
-			writeJSON(w, http.StatusOK, obj)
+			writeJSON(w, status, obj)
 			return
 		}
-		writeRaw(w, http.StatusOK, actorView(r, raw))
+		writeRaw(w, status, actorView(r, raw))
 	}
+}
+
+// withoutPassword returns obj without its password, which is stored apart
+// from the record (see StashPassword).
+func withoutPassword(obj map[string]any) map[string]any {
+	if _, ok := obj["password"]; !ok {
+		return obj
+	}
+	out := make(map[string]any, len(obj))
+	for k, v := range obj {
+		if k != "password" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// writeRenameConflict is erchef's 409 for an update that renames an actor onto
+// a taken name (chef_wm_named_client and oc_chef_wm_named_user
+// conflict_message).
+func writeRenameConflict(w http.ResponseWriter, segment, name string) {
+	if segment == "users" {
+		writeError(w, http.StatusConflict, "User '"+name+"' already exists")
+		return
+	}
+	writeError(w, http.StatusConflict, "Client already exists")
+}
+
+// clientDestinationName is the name a client update gives the client, as
+// erchef's chef_client:destination_name reads it: "name", or "clientname",
+// which must agree when both are given, or else the path's name. It sets the
+// fields obj carries to it, and returns the 400 message when the body is
+// refused.
+func clientDestinationName(obj map[string]any, pathName string) (string, string) {
+	n, hasName := obj["name"]
+	cn, hasClientName := obj["clientname"]
+	var dest any
+	switch {
+	case hasName && hasClientName && n != cn:
+		return "", "name and clientname must match"
+	case hasName:
+		dest = n
+	case hasClientName:
+		dest = cn
+	default:
+		dest = pathName
+	}
+	s, ok := dest.(string)
+	if !ok || !clientNameRE.MatchString(s) {
+		return "", invalidClientNameMessage(fmt.Sprint(dest))
+	}
+	obj["name"] = s
+	if hasClientName {
+		obj["clientname"] = s
+	}
+	return s, ""
 }
 
 func (a *API) scopedDelete(segment string, scope scopeFunc) http.HandlerFunc {
@@ -510,13 +889,13 @@ func (a *API) scopedDelete(segment string, scope scopeFunc) http.HandlerFunc {
 		// A revocation: held from the group cleanup through deleting the
 		// record, so no group write or new membership row can name the actor
 		// in between (see groupmembers.go).
-		a.membership.Lock()
-		defer a.membership.Unlock()
+		unlock := a.membership.Lock(org.Name())
+		defer unlock()
 		if _, ok, err := org.Get(segment, name); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		} else if !ok {
-			writeError(w, http.StatusNotFound, "Cannot find "+segment+" "+name)
+			writeError(w, http.StatusNotFound, notFoundMessage(segment, name))
 			return
 		}
 		// Everything that names the actor goes before the actor itself. ACLs,
@@ -531,9 +910,15 @@ func (a *API) scopedDelete(segment string, scope scopeFunc) http.HandlerFunc {
 		case "users":
 			// Its org memberships, group memberships, pending invitations,
 			// every ACL entry naming it, and its server-admins membership.
+			// Its password goes too, or the next user given the name without
+			// one of its own would accept it.
 			cleanup = append(cleanup,
 				func() error { return a.removeUserFromOrgs(name) },
-				func() error { return dropServerAdmin(a.store.Global(), name) })
+				func() error { return dropServerAdmin(a.store.Global(), name) },
+				func() error {
+					_, _, err := a.store.Global().Delete(PasswordsCollection, name)
+					return err
+				})
 		case "clients":
 			// Registration put it in the org's "clients" group, and ACLs may
 			// name it. Only its client entries go: a user of the same name is
@@ -557,7 +942,7 @@ func (a *API) scopedDelete(segment string, scope scopeFunc) http.HandlerFunc {
 			return
 		}
 		if !ok {
-			writeError(w, http.StatusNotFound, "Cannot find "+segment+" "+name)
+			writeError(w, http.StatusNotFound, notFoundMessage(segment, name))
 			return
 		}
 		writeRaw(w, http.StatusOK, enveloped(segment, orgSegment(r), actorView(r, raw)))
@@ -569,7 +954,9 @@ func (a *API) scopedDelete(segment string, scope scopeFunc) http.HandlerFunc {
 // invitation pending for it, and every ACL entry naming it, there and in the
 // global scope where users' own ACLs live. (Dissociating a
 // user from one org keeps its ACL entries, as Chef does: the actor still
-// exists, and is the same actor if it is invited back.)
+// exists, and is the same actor if it is invited back. Under enforcement the
+// org membership gate, as in erchef, is what keeps those entries from granting
+// anything meanwhile; see org_membership_gate.go.)
 func (a *API) removeUserFromOrgs(user string) error {
 	// Users' own ACLs live in the global scope and can name other users.
 	if err := removeFromACLs(a.store.Global(), "users", user); err != nil {

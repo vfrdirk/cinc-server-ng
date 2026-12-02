@@ -15,6 +15,7 @@ import (
 	"crypto/rsa"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"sync"
@@ -70,12 +71,38 @@ type Options struct {
 	// webui-impersonation mechanism. When empty, the bootstrap admin key doubles
 	// as the webui key, so the key written by --key-out works out of the box.
 	WebUIKey []byte
-	// MaxBodyBytes caps the size of a request body the server will read into
-	// memory, so a single oversized request cannot exhaust memory. It applies to
-	// every path, including the unauthenticated cookbook file store (whose
-	// handler reads the uploaded file fully into memory). Defaults to 1 GiB; set
-	// a negative value to disable the limit.
+	// MaxBodyBytes caps the size of an API request body, which the server reads
+	// into memory whole (a signed body's hash is part of its signature). A body
+	// over it is refused with 413, as Chef Infra Server refuses one over
+	// opscode_erchef['max_request_size'], whose default of 2,000,000 bytes is
+	// this one's. Set a negative value to disable the limit.
 	MaxBodyBytes int64
+	// MaxFileStoreBytes caps the size of a cookbook file uploaded to the
+	// pre-signed file-store URL, whose handler also reads it into memory.
+	// Defaults to 250 MiB, the nginx['client_max_body_size'] that is Chef
+	// Infra Server's only limit on cookbook files. Set a negative value to
+	// disable the limit.
+	MaxFileStoreBytes int64
+	// BodyTimeout bounds how long a client may take to send a request body.
+	// An API body, which is read whole before its signature is checked, must
+	// arrive within it in all; a cookbook file-store upload, which may be
+	// large and slow, is cut off only when it sends nothing for this long
+	// (nginx's client_body_timeout). Defaults to DefaultBodyTimeout; a
+	// negative value disables it.
+	BodyTimeout time.Duration
+	// MaxConnections caps how many client connections the server holds at
+	// once. A connection past it waits in the listen backlog until another
+	// closes. Zero or less means no cap.
+	MaxConnections int
+	// Logger receives server-side diagnostics, such as the specific reason a
+	// request failed to authenticate (the client is told only that it did).
+	// Defaults to slog.Default().
+	Logger *slog.Logger
+	// sandboxSweepEvery is how often the running server reclaims expired
+	// sandboxes and the unreferenced files they announced
+	// (api.SweepSandboxes). Defaults to defaultSandboxSweepEvery; tests
+	// shorten it.
+	sandboxSweepEvery time.Duration
 	// Storage selects the persistence backend: "memory" (default, ephemeral),
 	// "sqlite" (durable, one file) or "postgres" (durable, shareable by several
 	// servers). Ignored when Backend is set.
@@ -110,11 +137,41 @@ type Options struct {
 	// read at New and again on ReloadTLS.
 	TLSCertFile string
 	TLSKeyFile  string
+	// BootstrapUser, when set, names a human administrator created at startup
+	// with BootstrapPassword, so a fresh server has someone who can log in to a
+	// web console (cinc-console authenticates by password, then signs as the
+	// user with the webui key). The user joins the global server-admins group
+	// and becomes a member of every organization in Orgs and of its users and
+	// admins groups. On a store that already holds the user (a restart on
+	// SQLite), its password and profile are left alone, since an operator may
+	// have changed them; only the memberships are ensured. BootstrapPassword is
+	// required with it, and neither it nor BootstrapEmail may be set without it.
+	BootstrapUser     string
+	BootstrapPassword string
+	// BootstrapEmail is the bootstrap user's email address, which a password
+	// user must have. Defaults to "<BootstrapUser>@localhost.localdomain".
+	BootstrapEmail string
 	// Backend, when non-nil, is used directly and overrides Storage/DB. It lets
 	// embedding tests inject a specific store.Backend (e.g. a shared in-memory
 	// SQLite DB).
 	Backend store.Backend
 }
+
+// The default body caps, Chef Infra Server's: opscode_erchef's
+// max_request_size as packaged (erchef's built-in fallback is 1,000,000; every
+// Chef Infra Server package sets 2,000,000, and pedant checks a body of exactly
+// that size is accepted), and nginx's client_max_body_size of 250m, the only
+// cap on a cookbook file.
+const (
+	DefaultMaxBodyBytes      = 2000000
+	DefaultMaxFileStoreBytes = 250 << 20
+)
+
+// DefaultBodyTimeout is BodyTimeout's default. A full-size API body
+// (DefaultMaxBodyBytes) arrives within it at about 130 kbit/s, and a
+// chef-client node save is usually a small fraction of that; a file-store
+// upload only has to keep sending.
+const DefaultBodyTimeout = 2 * time.Minute
 
 func (o *Options) withDefaults() {
 	if o.Addr == "" {
@@ -135,12 +192,48 @@ func (o *Options) withDefaults() {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
+	if o.Logger == nil {
+		o.Logger = slog.Default()
+	}
 	if o.StatsUser == "" {
 		o.StatsUser = DefaultStatsUser
 	}
 	if o.MaxBodyBytes == 0 {
-		o.MaxBodyBytes = 1 << 30 // 1 GiB
+		o.MaxBodyBytes = DefaultMaxBodyBytes
 	}
+	if o.MaxFileStoreBytes == 0 {
+		o.MaxFileStoreBytes = DefaultMaxFileStoreBytes
+	}
+	if o.BodyTimeout == 0 {
+		o.BodyTimeout = DefaultBodyTimeout
+	}
+	if o.sandboxSweepEvery == 0 {
+		o.sandboxSweepEvery = defaultSandboxSweepEvery
+	}
+}
+
+// defaultSandboxSweepEvery is how often a running server sweeps expired
+// sandboxes, as bookshelf's cleanup task runs on a timer.
+const defaultSandboxSweepEvery = 10 * time.Minute
+
+// bootstrapUser validates the Bootstrap* options and returns the user to
+// create, or nil when none is configured. Called after withDefaults, so
+// AdminName is set.
+func (o *Options) bootstrapUser() (*api.BootstrapUser, error) {
+	if o.BootstrapUser == "" {
+		if o.BootstrapPassword != "" || o.BootstrapEmail != "" {
+			return nil, errors.New("BootstrapPassword and BootstrapEmail require BootstrapUser (--bootstrap-user)")
+		}
+		return nil, nil
+	}
+	if o.BootstrapUser == o.AdminName {
+		return nil, fmt.Errorf("bootstrap user %q is the superuser (--admin); choose another name", o.BootstrapUser)
+	}
+	u := &api.BootstrapUser{Name: o.BootstrapUser, Password: o.BootstrapPassword, Email: o.BootstrapEmail}
+	if err := u.Validate(); err != nil {
+		return nil, err
+	}
+	return u, nil
 }
 
 // buildStore constructs the data store for the given options: an injected Backend
@@ -232,11 +325,24 @@ type Server struct {
 	validatorKeys map[string][]byte // org name -> PEM-encoded validator private key
 	keyCache      *auth.PublicKeyCache
 	users         *userNames     // global user names, for resolveAuth
-	webuiPub      *rsa.PublicKey // verifies X-Ops-Request-Source: web requests
-	fileStoreKey  []byte         // signs/verifies pre-signed cookbook file-store URLs
-	api           *api.API
-	url           string
-	certs         *certLoader // nil unless serving TLS
+	adminPub      *rsa.PublicKey // public half of adminKey
+	// webuiPub verifies X-Ops-Request-Source: web requests when a WebUIKey
+	// was configured. When nil, the admin user's current keys do (webuiKeys).
+	webuiPub     *rsa.PublicKey
+	fileStoreKey []byte // signs/verifies pre-signed cookbook file-store URLs
+	api          *api.API
+	url          string
+	certs        *certLoader // nil unless serving TLS
+	// bootstrapWarning says why the bootstrap user was not granted its
+	// memberships at startup, or is empty.
+	bootstrapWarning string
+	// onVerify, when set (by tests), is called each time authMiddleware
+	// checks a request's signature.
+	onVerify func()
+	// stopSweep ends the sandbox sweep Start runs; sweepDone closes when it
+	// has. Both are nil until Start.
+	stopSweep chan struct{}
+	sweepDone chan struct{}
 }
 
 // upgradeOrgACLs brings every org in st to erchef's org ACL policy (see
@@ -287,6 +393,50 @@ func upgradeACLActors(st *store.Store) error {
 	return nil
 }
 
+// upgradeValidatorClientACLs takes each org's validators off the stored ACLs
+// of the clients they registered (see api.UpgradeValidatorClientACLs).
+func upgradeValidatorClientACLs(st *store.Store) error {
+	names, err := st.ListOrgs()
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		org, ok, err := st.Org(name)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		if err := api.UpgradeValidatorClientACLs(org); err != nil {
+			return fmt.Errorf("upgrade org %q client ACLs: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// upgradeObjectACLs stores every org's objects' creation ACLs (see
+// api.UpgradeObjectACLs). On a store with nothing to change it writes nothing.
+func upgradeObjectACLs(st *store.Store) error {
+	names, err := st.ListOrgs()
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		org, ok, err := st.Org(name)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		if err := api.UpgradeObjectACLs(org); err != nil {
+			return fmt.Errorf("upgrade org %q object ACLs: %w", name, err)
+		}
+	}
+	return nil
+}
+
 // upgradePasswords hashes any plain-text password a durable store holds from
 // an older version, in the global scope (users) and every org. On a store
 // with none it reads each passwords collection once and writes nothing.
@@ -323,6 +473,10 @@ func New(opts Options) (*Server, error) {
 	}
 	if opts.Repo != "" && opts.StatePath != "" {
 		return nil, errors.New("options Repo and StatePath are mutually exclusive; a state directory already subsumes a chef-repo")
+	}
+	bootstrapUser, err := opts.bootstrapUser()
+	if err != nil {
+		return nil, err
 	}
 	if opts.ExternalURL != "" {
 		base, err := normalizeExternalURL(opts.ExternalURL)
@@ -413,9 +567,11 @@ func New(opts Options) (*Server, error) {
 	}
 
 	// The webui key verifies management-console requests (X-Ops-Request-Source:
-	// web). It defaults to the admin key, so the --key-out key acts as the webui
-	// key without extra setup; a distinct key may be supplied via WebUIKey.
-	webuiPub := &adminPriv.PublicKey
+	// web). A distinct key may be supplied via WebUIKey. Without one, the admin
+	// user's keys serve, read per request (webuiKeys), so the --key-out key acts
+	// as the webui key without extra setup and a key the admin rotates away,
+	// deletes or lets expire stops verifying web requests with it.
+	var webuiPub *rsa.PublicKey
 	if len(opts.WebUIKey) > 0 {
 		webuiPub, err = parseWebUIKey(opts.WebUIKey)
 		if err != nil {
@@ -453,6 +609,12 @@ func New(opts Options) (*Server, error) {
 		return nil, err
 	}
 
+	// Versions before it gave a validator every permission on each client it
+	// registered. It runs after upgradeACLActors, which types the lists it edits.
+	if err := upgradeValidatorClientACLs(st); err != nil {
+		return nil, err
+	}
+
 	// Versions before password hashing stored passwords as plain text.
 	if err := upgradePasswords(st); err != nil {
 		return nil, err
@@ -479,6 +641,28 @@ func New(opts Options) (*Server, error) {
 		if _, err := state.Load(st, opts.StatePath); err != nil {
 			return nil, fmt.Errorf("load state %q: %w", opts.StatePath, err)
 		}
+	}
+
+	// Under enforcement every object needs the ACL erchef would have created
+	// it with: those loaded just above have none, and an older version wrote
+	// none for some kinds and an over-broad one for clients (see
+	// api.UpgradeObjectACLs).
+	if opts.EnforceACL {
+		if err := upgradeObjectACLs(st); err != nil {
+			return nil, err
+		}
+	}
+
+	// After the orgs (it joins each) and any state load (which may already
+	// define the user). A store that was fresh this startup holds only what
+	// the operator loaded into it, so a user of the name there is trusted.
+	var bootstrapWarning string
+	if bootstrapUser != nil {
+		res, err := bootstrapUser.Apply(st, opts.Orgs, adminFresh)
+		if err != nil {
+			return nil, err
+		}
+		bootstrapWarning = res.Refused
 	}
 
 	// The cookbook file store cannot use Mixlib signing (clients transfer file
@@ -513,9 +697,12 @@ func New(opts Options) (*Server, error) {
 		adminKey:      auth.EncodePrivateKeyPEM(adminPriv),
 		validatorKeys: validatorKeys,
 		keyCache:      auth.NewPublicKeyCache(),
+		adminPub:      &adminPriv.PublicKey,
 		webuiPub:      webuiPub,
 		fileStoreKey:  fileStoreKey,
 		certs:         certs,
+
+		bootstrapWarning: bootstrapWarning,
 	}
 	apiInstance := api.New(st,
 		api.WithACLEnforcement(opts.EnforceACL),
@@ -524,18 +711,25 @@ func New(opts Options) (*Server, error) {
 		api.WithExternalURL(opts.ExternalURL),
 	)
 	s.api = apiInstance
-	handler := apiInstance.Handler()
+	handler := s.enforceBodySize(apiInstance.Handler())
 	if !opts.DisableAuth {
 		handler = s.authMiddleware(handler)
 	}
+	// erchef judges the API version header in service_available, before the
+	// signature: an unacceptable version is a 406 even unsigned, and a 401
+	// carries the negotiation header too.
+	handler = api.WithAPIVersion(handler)
 	// Measure outside authentication, so requests rejected before they reach a
 	// route are counted too — a flood of bad credentials is worth seeing.
 	handler = apiInstance.Instrument(handler)
 	// Cap the request body outermost, so the limit is in force before any layer
 	// (auth, or a handler on an auth-exempt path) reads the body.
-	if opts.MaxBodyBytes > 0 {
-		handler = limitBody(handler, opts.MaxBodyBytes)
-	}
+	handler = s.limitBody(handler)
+	// Trim a trailing slash before anything judges the path, so that the body
+	// cap, the auth layer's exemptions (/_status, /_stats with HTTP Basic, the
+	// pre-signed file store) and the router all decide on the same path. The
+	// signature is unaffected: Mixlib's canonical path drops a trailing slash.
+	handler = api.WithoutTrailingSlash(handler)
 	s.handler = handler
 	return s, nil
 }
@@ -571,6 +765,9 @@ func (s *Server) Start() error {
 	if err != nil {
 		return err
 	}
+	if s.opts.MaxConnections > 0 {
+		ln = limitListener(ln, s.opts.MaxConnections)
+	}
 	s.listener = ln
 	s.url = "http://" + ln.Addr().String()
 	s.httpSrv = &http.Server{
@@ -592,10 +789,32 @@ func (s *Server) Start() error {
 		}
 	}()
 
+	s.stopSweep, s.sweepDone = make(chan struct{}), make(chan struct{})
+	go s.sweepSandboxes()
+
 	// Warm the serving path so the first real client request is not the one that
 	// pays for cold connection handling, code paths, pools, and GC heap growth.
 	s.prewarm()
 	return nil
+}
+
+// sweepSandboxes reclaims expired sandboxes and the files only they named,
+// every Options.sandboxSweepEvery until Stop. A failed sweep is logged and
+// retried on the next tick.
+func (s *Server) sweepSandboxes() {
+	defer close(s.sweepDone)
+	tick := time.NewTicker(s.opts.sandboxSweepEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-s.stopSweep:
+			return
+		case <-tick.C:
+			if err := s.api.SweepSandboxes(); err != nil {
+				s.opts.Logger.Warn("sandbox sweep failed", "error", err)
+			}
+		}
+	}
 }
 
 // Stop gracefully shuts the server down and releases the store backend (e.g.
@@ -603,6 +822,11 @@ func (s *Server) Start() error {
 func (s *Server) Stop(ctx context.Context) error {
 	if s.httpSrv == nil {
 		return s.store.Close()
+	}
+	if s.stopSweep != nil {
+		close(s.stopSweep)
+		<-s.sweepDone
+		s.stopSweep = nil
 	}
 	err := s.httpSrv.Shutdown(ctx)
 	if err != nil {
@@ -631,12 +855,37 @@ func (s *Server) Drain() {
 // URL is the base URL the server is listening on (valid after Start).
 func (s *Server) URL() string { return s.url }
 
-// AdminKey returns the PEM-encoded private key for the admin user. Sign
-// requests with this key (and AdminName) to act as the administrator.
+// AdminKey returns the PEM-encoded private key the admin user was bootstrapped
+// with. Sign requests with this key (and AdminName) to act as the
+// administrator, as long as AdminKeyCurrent says it still can: the server
+// holds only the private key it generated, so once the admin replaces, deletes
+// or lets that key expire through the keys API, this key no longer
+// authenticates and the server has no private half of the new one to hand out.
 func (s *Server) AdminKey() []byte { return s.adminKey }
+
+// AdminKeyCurrent reports whether AdminKey is still one of the admin user's
+// unexpired keys, so that it authenticates as the admin (and, with no WebUIKey
+// configured, signs web-UI requests).
+func (s *Server) AdminKeyCurrent() bool {
+	pubs, _, ok, err := s.parseActorRecord(s.store.Global(), "users", s.opts.AdminName)
+	if err != nil || !ok {
+		return false
+	}
+	for _, pub := range pubs {
+		if pub.Equal(s.adminPub) {
+			return true
+		}
+	}
+	return false
+}
 
 // AdminName returns the bootstrap admin user name.
 func (s *Server) AdminName() string { return s.opts.AdminName }
+
+// BootstrapWarning says why the configured bootstrap user (BootstrapUser) was
+// not made an admin at startup: a user of that name exists that the bootstrap
+// did not create. It is empty when the user was created or granted as usual.
+func (s *Server) BootstrapWarning() string { return s.bootstrapWarning }
 
 // ValidatorKey returns the PEM-encoded private key for an organization's
 // "<org>-validator" client, or nil if the org was not created at bootstrap.
@@ -657,9 +906,11 @@ func (s *Server) Store() *store.Store { return s.store }
 func (s *Server) Metrics() *metrics.Registry { return s.api.Metrics() }
 
 // readHeaderTimeout bounds how long a client may take to send its request
-// headers (the Slowloris defence). Real chef-client and knife send headers
-// immediately. Only the header phase is bounded: a ReadTimeout or WriteTimeout
-// would cap whole bodies and cut off large cookbook transfers on slow links.
+// headers (the Slowloris defence for the header phase; Options.BodyTimeout,
+// applied per request by limitBody, covers the body). Real chef-client and
+// knife send headers immediately. There is no ReadTimeout or WriteTimeout:
+// they would cap whole bodies and responses and cut off large cookbook
+// transfers on slow links.
 var readHeaderTimeout = 10 * time.Second
 
 // idleTimeout closes keep-alive connections that sit unused, so idle sockets

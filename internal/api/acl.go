@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"slices"
 
+	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
 
@@ -67,23 +68,154 @@ func defaultACL() map[string]any {
 	}
 }
 
-// writeCreatorACL seeds a newly created object's per-object ACL from the container
-// default plus the creating actor, granting the creator full control of what it
-// created (mirroring Chef, where the creator owns the object — e.g. a chef-client
-// can update the node it just registered). It is written only under ACL
+// writeCreatorACL seeds a newly created object's per-object ACL the way erchef
+// does (oc_chef_authz:create_entity_with_container_acl): its container's ACL as
+// it stands now, merged with full control for the creating actor (so a
+// chef-client can update the node it just registered) and, for a client, for
+// the client itself. A container's ACL is
+// what an admin narrows to narrow every object created in it, and erchef's
+// clients container gives the users group read and delete only, so a member
+// can't take over another client's keys. Users are global and have no org
+// container; they keep the object default. It is written only under ACL
 // enforcement, so the permissive default stores no extra ACLs. The creator is
 // granted as the user or the client it is, never as both.
+//
+// A validator registering a client is the exception: erchef creates that
+// client as the authz superuser (oc_chef_wm_base:create_in_container), so the
+// validator holds nothing on it. Granted as creator, anyone with the validator
+// key could add a key to every client it registered and act as that node.
 func writeCreatorACL(org *store.Org, typ, name string, creator Actor) error {
+	acl, err := creationACL(org, typ)
+	if err != nil {
+		return err
+	}
 	kind := "users"
 	if creator.IsClient {
 		kind = "clients"
 	}
-	acl := defaultACL()
-	for _, p := range aclPerms {
-		ace := acl[p].(map[string]any)
-		ace[kind] = append(ace[kind].([]string), creator.Name)
+	validator := false
+	if typ == "clients" && creator.IsClient {
+		if validator, err = isValidatorClient(org, creator.Name); err != nil {
+			return err
+		}
+	}
+	if !validator {
+		grantAll(acl, kind, creator.Name)
+	}
+	// bifrost puts a new actor in its own ACL (create_and_add_permissions), so
+	// a client may read its own record and manage its own keys. A user's access
+	// to itself is the self rule in classifyUsers.
+	if typ == "clients" {
+		grantAll(acl, "clients", name)
 	}
 	return org.Put("acls", aclKey(typ, name), mustEncode(acl))
+}
+
+// isValidatorClient reports whether name is a client of org that acts as a
+// validator: its record is flagged validator, which is how erchef recognizes
+// one (#chef_client{validator = true}) whatever its name, or it is the org's
+// validator, "<org>-validator".
+//
+// The name is there because it is what lets the org's validator create clients
+// here: erchef lets a validator create clients because of its flag and keeps
+// it out of the clients container's ACL, while this server grants that create
+// to the name (validatorClientsACL). Were the exemption keyed off the flag
+// alone, the org's validator with its flag cleared would keep the create the
+// container grants its name and be granted, as creator, every client it
+// registered from then on. The org's validator cannot be renamed (scopedPut),
+// so the name stays bound to it.
+func isValidatorClient(org *store.Org, name string) (bool, error) {
+	raw, ok, err := org.Get("clients", name)
+	if err != nil || !ok {
+		return false, err
+	}
+	if name == org.Name()+"-validator" {
+		return true, nil
+	}
+	doc, err := chefjson.DecodeObject(raw)
+	if err != nil {
+		return false, nil
+	}
+	return doc["validator"] == true, nil
+}
+
+// grantAll adds name, as an actor of kind ("users" or "clients"), to every
+// permission of acl.
+func grantAll(acl map[string]any, kind, name string) {
+	for _, p := range aclPerms {
+		ace := acl[p].(map[string]any)
+		if names := ace[kind].([]string); !slices.Contains(names, name) {
+			ace[kind] = append(names, name)
+		}
+	}
+}
+
+// creationACL is the ACL a new object of type typ starts from before its
+// creator is added: a copy of its container's effective ACL, typed as users,
+// clients and groups. The clients container stored here also names the org's
+// validator on create, which erchef handles in its clients handler rather than
+// in the ACL, so that entry is left off the copy.
+func creationACL(org *store.Org, typ string) (map[string]any, error) {
+	if typ == "users" {
+		return defaultACL(), nil
+	}
+	container, err := loadACL(org, "containers", typ)
+	if err != nil {
+		return nil, err
+	}
+	validator := org.Name() + "-validator"
+	acl := map[string]any{}
+	for _, p := range aclPerms {
+		ace, _ := container[p].(map[string]any)
+		clients := aceStrings(ace["clients"])
+		if typ == "clients" {
+			clients = slices.DeleteFunc(clients, func(c string) bool { return c == validator })
+		}
+		acl[p] = typedACE(aceStrings(ace["users"]), clients, aceStrings(ace["groups"]))
+	}
+	return acl, nil
+}
+
+// aceStrings copies an ACE list, which is a []string in an ACL built here (the
+// fallback policy) and a []any in one decoded from the store.
+func aceStrings(v any) []string {
+	if s, ok := v.([]string); ok {
+		return slices.Clone(s)
+	}
+	return jsonStrings(v)
+}
+
+// writeContainerACL stores the ACL an object of type typ takes when it is
+// created with no creator to grant (loaded from a chef-repo or state
+// directory, or created before per-object ACLs were written): its container's
+// ACL and, for a client, the client itself.
+func writeContainerACL(org *store.Org, typ, name string) error {
+	acl, err := fallbackACL(org, typ, name)
+	if err != nil {
+		return err
+	}
+	return org.Put("acls", aclKey(typ, name), mustEncode(acl))
+}
+
+// isNewObject reports whether typ/name does not exist yet, so that a write to
+// it creates it and must store its creation ACL (grantCreator). A handler that
+// can create an object by writing to it (a first cookbook version, a first
+// policy revision, a policy push to a new group) asks before the write. It
+// reads nothing, and reports false, unless ACLs are enforced.
+func (a *API) isNewObject(org *store.Org, typ, name string) (bool, error) {
+	if !a.enforceACL {
+		return false, nil
+	}
+	ok, err := aclObjectExists(org, typ, name)
+	return !ok, err
+}
+
+// grantCreatorIfNew is grantCreator for an object isNewObject found new.
+func (a *API) grantCreatorIfNew(r *http.Request, org *store.Org, typ, name string, isNew bool) error {
+	if !isNew {
+		return nil
+	}
+	return a.grantCreator(r, org, typ, name)
 }
 
 // grantCreator records the creating actor as the owner of a newly created object.
@@ -100,6 +232,27 @@ func (a *API) grantCreator(r *http.Request, org *store.Org, typ, name string) er
 	return writeCreatorACL(org, typ, name, actor)
 }
 
+// grantContainerCreator stores a new container's ACL: full control for its
+// creator and nothing else. erchef's merge_acl_from_container skips containers,
+// so a container does not take its parent's ACL, and bifrost's creator grant
+// is all it has. Like grantCreator, it writes only under enforcement.
+func (a *API) grantContainerCreator(r *http.Request, org *store.Org, name string) error {
+	if !a.enforceACL {
+		return nil
+	}
+	actor, ok := actorFromContext(r.Context())
+	if !ok {
+		return nil
+	}
+	kind := "users"
+	if actor.IsClient {
+		kind = "clients"
+	}
+	acl := policyACL()
+	grantAll(acl, kind, actor.Name)
+	return org.Put("acls", aclKey("containers", name), mustEncode(acl))
+}
+
 // deleteACL removes an object's per-object ACL.
 //
 // An ACL is keyed by object type and name, and loadACL resolves it by that key
@@ -108,9 +261,9 @@ func (a *API) grantCreator(r *http.Request, org *store.Org, typ, name string) er
 // to take the ACL with the object, or a grant made to a contractor on last
 // year's "vault" data bag still governs this year's.
 //
-// Objects created through createObject/createActor happen to mask this, since
-// grantCreator overwrites the ACL on create; data bags, cookbooks, policies,
-// groups and containers have no such path and inherit the stale one verbatim.
+// Every create path overwrites the ACL through grantCreator, which masks a
+// stale one under enforcement; without enforcement nothing does, and a stale
+// one would be what enforcement finds once it is turned on.
 func deleteACL(org *store.Org, typ, name string) error {
 	_, _, err := org.Delete("acls", aclKey(typ, name))
 	return err
@@ -148,7 +301,7 @@ func aclObjectFound(w http.ResponseWriter, org *store.Org, typ, name string) boo
 		return false
 	}
 	if !ok {
-		writeError(w, http.StatusNotFound, "Cannot find "+typ+" "+name)
+		writeError(w, http.StatusNotFound, aclNotFoundMessage(typ, name))
 		return false
 	}
 	return true
@@ -165,15 +318,22 @@ func loadACL(org *store.Org, typ, name string) (map[string]any, error) {
 			return m, nil
 		}
 	}
-	return fallbackACL(typ, name), nil
+	return fallbackACL(org, typ, name)
 }
 
-// fallbackACL is the ACL an object with no stored one reports. For most objects
-// that is defaultACL(), which lets every org member (the "users" group) create,
-// update and delete.
+// fallbackACL is the ACL an object with no stored one reports.
 //
-// The organization, its containers and its groups instead report the ACL
-// erchef's org creation policy (oc_chef_authz_org_creator) gives them; see
+// An object in one of the org's containers reports the ACL it would have been
+// created with, less a creator: its container's ACL as stored now and, for a
+// client, the client itself (writeContainerACL). Every create path stores that
+// ACL (grantCreator), and the startup upgrade stores it for objects that
+// predate this or were loaded from disk (UpgradeObjectACLs), so this is the
+// net for a create path that forgets: it fails to the container's ACL, never
+// to a grant the container does not make. A global user, which has no
+// container, reports defaultACL().
+//
+// The organization, its containers and its default groups instead report the
+// ACL erchef's org creation policy (oc_chef_authz_org_creator) gives them; see
 // acl_policy.go. None of them gets an ACL written when it is created here
 // (bar the clients container, for the validator), so the policy has to live in
 // the fallback, and it is what keeps authority over the org with the admins:
@@ -190,16 +350,36 @@ func loadACL(org *store.Org, typ, name string) (map[string]any, error) {
 //
 // An ACL written for any of them through the _acl endpoints still replaces
 // this fallback, as for any object.
-func fallbackACL(typ, name string) map[string]any {
+func fallbackACL(org *store.Org, typ, name string) (map[string]any, error) {
 	switch typ {
 	case "organizations":
-		return orgACL()
+		return orgACL(), nil
 	case "containers":
-		return containerACL(name)
+		// The clients container's ACL is stored at org creation with the
+		// validator on create; should that row go (the superuser deleted the
+		// container), fall back to the same ACL so registration keeps working.
+		if name == "clients" {
+			return validatorClientsACL(org.Name() + "-validator"), nil
+		}
+		return containerACL(name), nil
 	case "groups":
-		return groupACL(name)
+		if slices.Contains(defaultGroups, name) {
+			return groupACL(name), nil
+		}
+	case "users":
+		return defaultACL(), nil
 	}
-	return defaultACL()
+	if !slices.Contains(aclObjectTypes, typ) {
+		return defaultACL(), nil
+	}
+	acl, err := creationACL(org, typ)
+	if err != nil {
+		return nil, err
+	}
+	if typ == "clients" {
+		grantAll(acl, "clients", name)
+	}
+	return acl, nil
 }
 
 // The org-scoped object handlers resolve the {org} path value to its store and

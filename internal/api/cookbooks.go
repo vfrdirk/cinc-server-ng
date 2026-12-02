@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
@@ -119,14 +120,36 @@ func (a *API) fileStoreURL(r *http.Request, org, checksum, op string) string {
 // cookbook from a manifest read at the start of the run.
 const fileStoreGrantTTL = time.Hour
 
+// refuseSignedFileStore refuses a file-store transfer that carries a signed
+// actor. The server authorizes the file store by the pre-signed grant in the
+// URL and attaches no actor when it does; a request that arrives with one was
+// authenticated as an ordinary signed request, so its grant was never checked.
+// That can only happen if the auth layer and the router disagreed about the
+// path, and the transfer must not go ahead on a signature alone.
+func refuseSignedFileStore(w http.ResponseWriter, r *http.Request) bool {
+	if _, ok := actorFromContext(r.Context()); !ok {
+		return false
+	}
+	writeError(w, http.StatusUnauthorized, "file store transfers are authorized by the pre-signed URL the server issued")
+	return true
+}
+
 func (a *API) putFile(w http.ResponseWriter, r *http.Request) {
+	if refuseSignedFileStore(w, r) {
+		return
+	}
 	org := a.org(w, r)
 	if org == nil {
 		return
 	}
 	checksum := r.PathValue("checksum")
+	// The server caps the body (MaxFileStoreBytes); past it the read fails.
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		if tooBig, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			WriteTooLarge(w, "File", tooBig.Limit)
+			return
+		}
 		writeError(w, http.StatusBadRequest, "could not read request body")
 		return
 	}
@@ -148,11 +171,15 @@ func (a *API) putFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) getFile(w http.ResponseWriter, r *http.Request) {
+	if refuseSignedFileStore(w, r) {
+		return
+	}
 	org := a.org(w, r)
 	if org == nil {
 		return
 	}
-	data, ok, err := org.BlobView(r.PathValue("checksum"))
+	data, release, ok, err := org.BlobView(r.PathValue("checksum"))
+	defer release()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -178,43 +205,46 @@ func (a *API) createSandbox(w http.ResponseWriter, r *http.Request) {
 	if org == nil {
 		return
 	}
-	var req struct {
-		Checksums map[string]any `json:"checksums"`
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "could not read request body")
+		return
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON body")
+	sums, msg := sandboxChecksums(body)
+	if msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
 
-	sums := make([]string, 0, len(req.Checksums))
-	for sum := range req.Checksums {
-		sums = append(sums, sum)
-	}
-	sort.Strings(sums)
-
 	id := sandboxID(sums)
 	out := map[string]any{}
-	for _, sum := range sums {
-		has, err := org.HasBlob(sum)
-		if err != nil {
+	// A file reported as needing no upload must survive until the sandbox is
+	// stored to protect it.
+	if !a.withBlobRefs(org, func() bool {
+		for _, sum := range sums {
+			has, err := org.HasBlob(sum)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return false
+			}
+			if has {
+				out[sum] = map[string]any{"needs_upload": false}
+			} else {
+				out[sum] = map[string]any{"url": a.fileStoreURL(r, org.Name(), sum, auth.FileStorePut), "needs_upload": true}
+			}
+		}
+		doc := map[string]any{
+			"sandbox_id":   id,
+			"checksums":    sums,
+			"is_completed": false,
+			"create_time":  a.now().UTC().Format(time.RFC3339),
+		}
+		if err := org.Put("sandboxes", id, mustEncode(doc)); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
-			return
+			return false
 		}
-		if has {
-			out[sum] = map[string]any{"needs_upload": false}
-		} else {
-			out[sum] = map[string]any{"url": a.fileStoreURL(r, org.Name(), sum, auth.FileStorePut), "needs_upload": true}
-		}
-	}
-
-	doc := map[string]any{
-		"sandbox_id":   id,
-		"checksums":    sums,
-		"is_completed": false,
-		"create_time":  time.Now().UTC().Format(time.RFC3339),
-	}
-	if err := org.Put("sandboxes", id, mustEncode(doc)); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		return true
+	}) {
 		return
 	}
 
@@ -225,11 +255,62 @@ func (a *API) createSandbox(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// sandboxChecksums returns the sorted checksums a sandbox request announces,
+// or the message erchef rejects it with. chef_sandbox:valid_checksum_hash
+// wants at least one checksum, each 32 hex digits (either case) mapped to
+// null, and chef_wm_malformed renders any failure as the constraint's
+// message, "Bad checksums!". Without this, any string became a file-store
+// path and an upload grant.
+func sandboxChecksums(body []byte) ([]string, string) {
+	const bad = "Bad checksums!"
+	var req map[string]json.RawMessage
+	if err := json.Unmarshal(body, &req); err != nil {
+		return nil, "invalid JSON"
+	}
+	raw, ok := req["checksums"]
+	if !ok {
+		return nil, "Field 'checksums' missing"
+	}
+	var entries map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &entries); err != nil || entries == nil || len(entries) == 0 {
+		return nil, bad
+	}
+	sums := make([]string, 0, len(entries))
+	for sum, v := range entries {
+		if !isMD5Hex(sum) || string(bytes.TrimSpace(v)) != "null" {
+			return nil, bad
+		}
+		sums = append(sums, sum)
+	}
+	sort.Strings(sums)
+	return sums, ""
+}
+
+// isMD5Hex is chef_sandbox:is_md5_hex: exactly 32 hex digits.
+func isMD5Hex(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *API) commitSandbox(w http.ResponseWriter, r *http.Request) {
 	org := a.org(w, r)
 	if org == nil {
 		return
 	}
+	// From reading the sandbox through storing it committed, a sweep must
+	// neither delete it nor the files it checks.
+	a.withBlobRefs(org, func() bool { a.commitSandboxLocked(w, r, org); return true })
+}
+
+func (a *API) commitSandboxLocked(w http.ResponseWriter, r *http.Request, org *store.Org) {
 	id := r.PathValue("id")
 	raw, ok, err := org.Get("sandboxes", id)
 	if err != nil {
@@ -240,9 +321,7 @@ func (a *API) commitSandbox(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "Cannot find sandbox "+id)
 		return
 	}
-	var doc struct {
-		Checksums []string `json:"checksums"`
-	}
+	var doc storedSandbox
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -266,7 +345,18 @@ func (a *API) commitSandbox(w http.ResponseWriter, r *http.Request) {
 		"checksums":    doc.Checksums,
 		"is_completed": true,
 	}
-	if err := org.Put("sandboxes", id, mustEncode(committed)); err != nil {
+	// The stored form keeps when the sandbox was made and committed, which
+	// decides when SweepSandboxes may reclaim its files; the response is as
+	// before.
+	stored := map[string]any{
+		"guid":         id,
+		"name":         id,
+		"checksums":    doc.Checksums,
+		"is_completed": true,
+		"create_time":  doc.CreateTime,
+		"commit_time":  a.now().UTC().Format(time.RFC3339),
+	}
+	if err := org.Put("sandboxes", id, mustEncode(stored)); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -530,6 +620,15 @@ func (a *API) putCookbookVersion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// The first version of a name creates the cookbook, whose ACL every later
+	// version shares.
+	isNew := false
+	if !existed {
+		if isNew, err = a.isNewObject(org, "cookbooks", name); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
 	// A frozen version is overwritten only with ?force, and stays frozen: erchef
 	// (chef_wm_cookbook_version is_conflict/from_json) never clears "frozen?".
 	if existed && storedFrozen(prev) {
@@ -548,20 +647,21 @@ func (a *API) putCookbookVersion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Every referenced file must already be in the blob store.
-	for _, sum := range manifestChecksums(m) {
-		has, err := org.HasBlob(sum)
-		if err != nil {
+	// Every referenced file must already be in the blob store, and stay there
+	// until the manifest that references it is stored.
+	if !a.withBlobRefs(org, func() bool {
+		if !requireBlobs(w, org, m) {
+			return false
+		}
+		if err := org.Put("cookbooks", cookbookKey(name, version), raw); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
-			return
+			return false
 		}
-		if !has {
-			writeError(w, http.StatusBadRequest, "Manifest has a checksum that hasn't been uploaded: "+sum)
-			return
-		}
+		return true
+	}) {
+		return
 	}
-
-	if err := org.Put("cookbooks", cookbookKey(name, version), raw); err != nil {
+	if err := a.grantCreatorIfNew(r, org, "cookbooks", name, isNew); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -572,7 +672,7 @@ func (a *API) putCookbookVersion(w http.ResponseWriter, r *http.Request) {
 	if existed {
 		var old map[string]any
 		if json.Unmarshal(prev, &old) == nil {
-			if err := gcOrphanedBlobs(org, manifestChecksums(old)); err != nil {
+			if err := a.gcOrphanedBlobs(org, manifestChecksums(old)); err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
@@ -631,7 +731,7 @@ func (a *API) deleteCookbookVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	var m map[string]any
 	if json.Unmarshal(raw, &m) == nil {
-		if err := gcOrphanedBlobs(org, manifestChecksums(m)); err != nil {
+		if err := a.gcOrphanedBlobs(org, manifestChecksums(m)); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -792,17 +892,60 @@ func referencedChecksums(org *store.Org) (map[string]bool, error) {
 	return refs, nil
 }
 
+// requireBlobs reports whether every file manifest m references is in the
+// blob store, answering 400 (or 500) when one is not. The caller holds the
+// org's blob-reference lock shared through the write that records m.
+func requireBlobs(w http.ResponseWriter, org *store.Org, m map[string]any) bool {
+	for _, sum := range manifestChecksums(m) {
+		has, err := org.HasBlob(sum)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return false
+		}
+		if !has {
+			writeError(w, http.StatusBadRequest, "Manifest has a checksum that hasn't been uploaded: "+sum)
+			return false
+		}
+	}
+	return true
+}
+
+// withBlobRefs runs fn holding org's blob-reference lock shared (see
+// blobRefLocks) and returns what fn does.
+func (a *API) withBlobRefs(org *store.Org, fn func() bool) bool {
+	l := a.blobRefs.org(org.Name())
+	l.RLock()
+	defer l.RUnlock()
+	return fn()
+}
+
 // gcOrphanedBlobs deletes each candidate checksum from the file store unless it
 // is still referenced by some remaining cookbook or artifact manifest. Call it
 // after removing a manifest so its now-orphaned content becomes unavailable,
-// while content shared with another version/artifact survives.
-func gcOrphanedBlobs(org *store.Org, candidates []string) error {
+// while content shared with another version/artifact survives. It holds the
+// org's blob-reference lock exclusively, so the caller must not hold it.
+func (a *API) gcOrphanedBlobs(org *store.Org, candidates []string) error {
+	if len(candidates) == 0 {
+		return nil
+	}
+	l := a.blobRefs.org(org.Name())
+	l.Lock()
+	defer l.Unlock()
+	return collectOrphanedBlobs(org, candidates)
+}
+
+// collectOrphanedBlobs is gcOrphanedBlobs for a caller already holding the
+// org's blob-reference lock exclusively.
+func collectOrphanedBlobs(org *store.Org, candidates []string) error {
 	if len(candidates) == 0 {
 		return nil
 	}
 	referenced, err := referencedChecksums(org)
 	if err != nil {
 		return err
+	}
+	if testHookBlobGC != nil {
+		testHookBlobGC()
 	}
 	for _, sum := range candidates {
 		if !referenced[sum] {

@@ -116,7 +116,9 @@ for Chef Infra Server) signs requests on a user's behalf using the **webui key**
 via the
 `X-Ops-Request-Source: web` mechanism, which cinc-server-ng supports. By default the
 webui key **is** the bootstrap admin key, i.e. the `dev-admin.pem` written above —
-no extra setup. (To use a distinct key instead, pass `--webui-key <path>`; production
+no extra setup. (More exactly, it is whichever keys the admin can currently sign
+with, so rotating the admin's key through the keys API rotates the console's too.
+To use a distinct key instead, pass `--webui-key <path>`; production
 setups should, see [DEPLOYMENT.md](DEPLOYMENT.md#running-cinc-console-against-it).)
 
 1. Start the durable dev server with auth on:
@@ -132,6 +134,16 @@ setups should, see [DEPLOYMENT.md](DEPLOYMENT.md#running-cinc-console-against-it
 3. Sign in to the console as a seeded user — **`tim` / `tim123`** — to browse
    the `acme` org's nodes, roles, environments, data bags, cookbooks, and
    Policyfiles, with the server enforcing that user's view.
+
+Against a server without the seeded `dev/test-repo` state, nobody has a
+password yet. Start it with `--bootstrap-user <name>` and the password in
+`CINC_SERVER_NG_BOOTSTRAP_PASSWORD` (or `--bootstrap-password-file`) to get a
+console admin of every `--orgs` org:
+
+```sh
+CINC_SERVER_NG_BOOTSTRAP_PASSWORD=alice123 \
+  go run ./cmd/cinc-server-ng --key-out dev-admin.pem --bootstrap-user alice
+```
 
 ACL enforcement is on by default, so the console exercises authorization exactly
 as it would against a real Chef Infra Server — answering with `403` where a

@@ -6,10 +6,14 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/cinc-project/cinc-server-ng/internal/api"
 	"github.com/cinc-project/cinc-server-ng/server"
 )
 
@@ -246,5 +250,208 @@ func TestStatsBanner(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The body caps default to Chef Infra Server's: opscode_erchef's
+// max_request_size for API requests and nginx's client_max_body_size for
+// cookbook files.
+func TestBodyCapFlagsDefault(t *testing.T) {
+	f, err := parseFlags(nil, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	if f.maxRequestSize != 2000000 {
+		t.Errorf("--max-request-size default = %d, want 2000000", f.maxRequestSize)
+	}
+	if f.maxFileSize != 250<<20 {
+		t.Errorf("--max-file-size default = %d, want 250 MiB", f.maxFileSize)
+	}
+}
+
+func TestBodyCapFlagsSet(t *testing.T) {
+	f, err := parseFlags([]string{"--max-request-size", "1000000", "--max-file-size", "1048576"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	opts := f.serverOptions(nil)
+	if opts.MaxBodyBytes != 1000000 || opts.MaxFileStoreBytes != 1048576 {
+		t.Errorf("options caps = %d, %d, want 1000000, 1048576", opts.MaxBodyBytes, opts.MaxFileStoreBytes)
+	}
+}
+
+// --body-timeout defaults to the server's own default, and --max-connections
+// to no cap, so neither changes a normal chef-client or knife run.
+func TestConnectionFlagsDefault(t *testing.T) {
+	f, err := parseFlags(nil, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	opts := f.serverOptions(nil)
+	if opts.BodyTimeout != server.DefaultBodyTimeout || opts.MaxConnections != 0 {
+		t.Errorf("defaults = %v, %d, want %v, 0", opts.BodyTimeout, opts.MaxConnections, server.DefaultBodyTimeout)
+	}
+}
+
+func TestConnectionFlagsSet(t *testing.T) {
+	f, err := parseFlags([]string{"--body-timeout", "30s", "--max-connections", "500"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	opts := f.serverOptions(nil)
+	if opts.BodyTimeout != 30*time.Second || opts.MaxConnections != 500 {
+		t.Errorf("options = %v, %d, want 30s, 500", opts.BodyTimeout, opts.MaxConnections)
+	}
+}
+
+// The bootstrap user's password comes from a file or the environment, never a
+// flag, so it stays off the command line and out of --help.
+func TestBootstrapUserFlags(t *testing.T) {
+	t.Setenv("CINC_SERVER_NG_BOOTSTRAP_PASSWORD", "env-secret")
+	f, err := parseFlags([]string{"--bootstrap-user", "alice", "--bootstrap-email", "alice@example.com"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	if f.bootstrapUser != "alice" || f.bootstrapEmail != "alice@example.com" || f.bootstrapPassword != "env-secret" {
+		t.Errorf("bootstrap = %q/%q/%q, want alice/alice@example.com/env-secret", f.bootstrapUser, f.bootstrapEmail, f.bootstrapPassword)
+	}
+	if opts := f.serverOptions(nil); opts.BootstrapUser != "alice" || opts.BootstrapEmail != "alice@example.com" || opts.BootstrapPassword != "env-secret" {
+		t.Errorf("options bootstrap = %q/%q/%q, want alice/alice@example.com/env-secret", opts.BootstrapUser, opts.BootstrapEmail, opts.BootstrapPassword)
+	}
+
+	var buf bytes.Buffer
+	if _, err := parseFlags([]string{"-h"}, &buf); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("parseFlags(-h) error = %v", err)
+	}
+	usage := buf.String()
+	if strings.Contains(usage, "env-secret") {
+		t.Errorf("usage leaks the bootstrap password:\n%s", usage)
+	}
+	for _, name := range []string{"-bootstrap-user", "-bootstrap-password-file", "-bootstrap-email"} {
+		if !strings.Contains(usage, name) {
+			t.Errorf("usage should document %s:\n%s", name, usage)
+		}
+	}
+	if strings.Contains(usage, "-bootstrap-password ") {
+		t.Errorf("usage offers a plain password flag:\n%s", usage)
+	}
+}
+
+// readPasswordFile drops one trailing newline (echo secret > file) and nothing
+// else.
+func TestReadPasswordFile(t *testing.T) {
+	for in, want := range map[string]string{
+		"s3cret\n":   "s3cret",
+		"s3cret\r\n": "s3cret",
+		"s3cret":     "s3cret",
+		"s3cret\n\n": "s3cret\n",
+		" s3cret \n": " s3cret ",
+	} {
+		path := filepath.Join(t.TempDir(), "pw")
+		if err := os.WriteFile(path, []byte(in), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readPasswordFile(path)
+		if err != nil || got != want {
+			t.Errorf("readPasswordFile(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+}
+
+// --init applies --bootstrap-user, so a pre-baked database already has the
+// console admin; the password file wins over the environment.
+func TestInitBootstrapsUser(t *testing.T) {
+	t.Setenv("CINC_SERVER_NG_BOOTSTRAP_PASSWORD", "env-secret")
+	dir := t.TempDir()
+	db, pwFile := filepath.Join(dir, "init.db"), filepath.Join(dir, "pw")
+	if err := os.WriteFile(pwFile, []byte("file-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"--storage", "sqlite", "--db", db, "--init",
+		"--bootstrap-user", "alice", "--bootstrap-password-file", pwFile}, io.Discard); err != nil {
+		t.Fatalf("run(--init): %v", err)
+	}
+	srv, err := server.New(server.Options{Storage: "sqlite", DB: db})
+	if err != nil {
+		t.Fatalf("reopen baked db: %v", err)
+	}
+	defer srv.Stop(context.Background())
+	stored, ok, err := srv.Store().Global().Get(api.PasswordsCollection, "alice")
+	if err != nil || !ok {
+		t.Fatalf("alice's password: ok=%v err=%v", ok, err)
+	}
+	if !api.VerifyPassword(stored, "file-secret") {
+		t.Error("alice's password is not the file's")
+	}
+}
+
+func TestBootstrapUserFlagErrors(t *testing.T) {
+	t.Setenv("CINC_SERVER_NG_BOOTSTRAP_PASSWORD", "")
+	missing := filepath.Join(t.TempDir(), "missing")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--bootstrap-user", "alice"}, "password"},
+		{[]string{"--bootstrap-user", "alice", "--bootstrap-password-file", missing}, "bootstrap password file"},
+		{[]string{"--bootstrap-password-file", missing}, "bootstrap password file"},
+	} {
+		if err := run(append(tc.args, "--init"), io.Discard); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("run(%v) = %v, want an error mentioning %q", tc.args, err, tc.want)
+		}
+	}
+}
+
+// --key-out writes the admin key only while it still authenticates: once the
+// admin has rotated it away through the keys API, the server holds no private
+// half of the admin's current key, so it leaves the file alone and says why
+// rather than overwrite it with a key that no longer works.
+func TestKeyOutSkipsARetiredAdminKey(t *testing.T) {
+	dir := t.TempDir()
+	db, keyFile := filepath.Join(dir, "k.db"), filepath.Join(dir, "pivotal.pem")
+
+	// Baseline: on a fresh database the bootstrap key is written.
+	if err := run([]string{"--storage", "sqlite", "--db", db, "--init", "--key-out", keyFile}, io.Discard); err != nil {
+		t.Fatalf("run(--init): %v", err)
+	}
+	written, err := os.ReadFile(keyFile)
+	if err != nil || !strings.Contains(string(written), "PRIVATE KEY") {
+		t.Fatalf("key file after first run: %q, %v", written, err)
+	}
+
+	// The admin retires the bootstrap key.
+	srv, err := server.New(server.Options{Storage: "sqlite", DB: db, DisableAuth: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest("DELETE", srv.URL()+"/users/pivotal/keys/default", nil)
+	req.Header.Set("X-Ops-Server-API-Version", "1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete default key = %d", resp.StatusCode)
+	}
+	if err := srv.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(keyFile, []byte("operator's key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := run([]string{"--storage", "sqlite", "--db", db, "--init", "--key-out", keyFile}, &buf); err != nil {
+		t.Fatalf("run(--init) after rotation: %v", err)
+	}
+	if got, _ := os.ReadFile(keyFile); string(got) != "operator's key\n" {
+		t.Errorf("key file overwritten with the retired key: %q", got)
+	}
+	if !strings.Contains(buf.String(), "not written") {
+		t.Errorf("no warning that the key was not written, got: %q", buf.String())
 	}
 }

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -8,14 +9,16 @@ import (
 	"time"
 
 	"github.com/cinc-project/cinc-server-ng/internal/auth"
+	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
 
 // Key management implements Chef's v1 key API for actors (clients and users).
 // Named keys live in a per-actor collection ("<segment>_keys:<actor>") within
-// the actor's scope (org for clients, global for users). As with actor
-// creation, a key POSTed without a public_key has one generated, and the
-// private key is returned once.
+// the actor's scope (org for clients, global for users). A key POST names its
+// expiration_date and either a public_key or "create_key": true, as erchef
+// requires; with create_key the server generates the pair and returns the
+// private key once.
 //
 // The "default" key is the stored "default" row when there is one, and is
 // otherwise synthesized from the actor record's public_key (which is where
@@ -64,11 +67,21 @@ func SigningKeys(org *store.Org, segment, name, actorPublicKey string, now time.
 		if keyName == defaultKeyName {
 			storedDefault = true
 		}
-		var k storedKey
-		if json.Unmarshal(raw, &k) != nil || k.PublicKey == "" || keyExpired(k.ExpirationDate, now) {
+		// Exact names, as parseActorRecord reads the actor record: a
+		// struct-tag decode would match them in any case.
+		row, err := chefjson.DecodeObject(raw)
+		if err != nil {
 			return true
 		}
-		keys = append(keys, k.PublicKey)
+		pub, _ := row["public_key"].(string)
+		expiration, isString := row["expiration_date"].(string)
+		if _, present := row["expiration_date"]; present && !isString {
+			return true
+		}
+		if pub == "" || keyExpired(expiration, now) {
+			return true
+		}
+		keys = append(keys, pub)
 		return true
 	})
 	if err != nil {
@@ -158,7 +171,7 @@ func loadActor(w http.ResponseWriter, org *store.Org, segment, name string) (map
 		return nil, false
 	}
 	if !ok {
-		writeError(w, http.StatusNotFound, "Cannot find "+segment+" "+name)
+		writeError(w, http.StatusNotFound, notFoundMessage(segment, name))
 		return nil, false
 	}
 	var obj map[string]any
@@ -280,15 +293,11 @@ func (a *API) addKey(segment string, scope scopeFunc) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "invalid JSON body")
 			return
 		}
-		keyName, _ := body["name"].(string)
-		if keyName == "" {
-			writeError(w, http.StatusBadRequest, "Field 'name' missing")
-			return
-		}
-		if msg := validateKeyFields(body); msg != "" {
+		if msg := validateKeyFields(body, true); msg != "" {
 			writeError(w, http.StatusBadRequest, msg)
 			return
 		}
+		keyName, _ := body["name"].(string)
 		// The default key made with the actor is a key like any other, so a
 		// second "default" conflicts with it even though it has no stored row.
 		if keyName == defaultKeyName && str(actor["public_key"]) != "" {
@@ -297,26 +306,46 @@ func (a *API) addKey(segment string, scope scopeFunc) http.HandlerFunc {
 		}
 
 		resp := map[string]any{"uri": keysBaseURL(r, segment, name) + "/" + keyName}
+		// validateKeyFields leaves exactly one source: a public_key, or a
+		// true create_key asking the server for a new pair.
 		pub, hasPub := body["public_key"].(string)
-		if !hasPub || pub == "" {
-			key, err := auth.GenerateKey()
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "key generation failed")
+		if !hasPub {
+			// A key name already taken is refused before the expensive
+			// generation, with the answer the create would give. The create
+			// checks again: this only spares the work.
+			if _, exists, err := org.View(keysColl(segment, name), keyName); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			} else if exists {
+				writeError(w, http.StatusConflict, "Key already exists")
 				return
 			}
-			pubPEM, err := auth.EncodePublicKeyPEM(&key.PublicKey)
+			newPub, priv, err := a.generateKeyPair(r.Context())
 			if err != nil {
-				writeError(w, http.StatusInternalServerError, "key encoding failed")
+				writeError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
-			pub = string(pubPEM)
-			resp["private_key"] = string(auth.EncodePrivateKeyPEM(key))
+			pub = newPub
+			resp["private_key"] = priv
+		}
+
+		// The checks above may be stale by now (key generation takes a
+		// while), so they are made again where the write is ordered against
+		// deleting or renaming the actor.
+		unlock := a.membership.RLock(org.Name())
+		defer unlock()
+		if actor, ok = loadActor(w, org, segment, name); !ok {
+			return
+		}
+		if keyName == defaultKeyName && str(actor["public_key"]) != "" {
+			writeError(w, http.StatusConflict, "Key already exists")
+			return
+		}
+		if hasPub && a.refuseSameNameKey(w, segment, name, pub) {
+			return
 		}
 
 		expiration, _ := body["expiration_date"].(string)
-		if expiration == "" {
-			expiration = "infinity"
-		}
 		stored := map[string]any{"name": keyName, "public_key": pub, "expiration_date": expiration}
 		if err := org.Create(keysColl(segment, name), keyName, mustEncode(stored)); errors.Is(err, store.ErrConflict) {
 			writeError(w, http.StatusConflict, "Key already exists")
@@ -342,8 +371,9 @@ func (a *API) putKey(segment string, scope scopeFunc) http.HandlerFunc {
 			return
 		}
 		name, keyName := r.PathValue("name"), r.PathValue("key")
-		actor, ok := loadActor(w, org, segment, name)
-		if !ok {
+		// The actor is read again for the writes, once they are ordered
+		// against its delete below; this read answers a missing one first.
+		if _, ok := loadActor(w, org, segment, name); !ok {
 			return
 		}
 		var body map[string]any
@@ -351,37 +381,64 @@ func (a *API) putKey(segment string, scope scopeFunc) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "invalid JSON body")
 			return
 		}
-		// As erchef's chef_key_base:maybe_generate_key_pair: create_key asks the
-		// server for a new pair in place of the key's public_key, so asking for
-		// both is contradictory. The flag is a request, never part of the key.
-		createKey, _ := body["create_key"].(bool)
-		delete(body, "create_key")
-		if createKey && str(body["public_key"]) != "" {
-			writeError(w, http.StatusBadRequest, "Since you requested a new key be created, you cannot also specify a public_key.")
+		// As erchef's chef_key:parse_binary_json(_, update): the body must
+		// carry at least one key field, and each one it carries is checked.
+		if !hasKeyUpdateField(body) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": keyUpdateFieldMissingMessage})
 			return
 		}
-		if msg := validateKeyFields(body); msg != "" {
+		if msg := validateKeyFields(body, false); msg != "" {
 			writeError(w, http.StatusBadRequest, msg)
 			return
 		}
+		// As erchef's chef_key_base:maybe_generate_key_pair: create_key asks the
+		// server for a new pair in place of the key's public_key. The flag is a
+		// request, never part of the key.
+		createKey, _ := body["create_key"].(bool)
+		delete(body, "create_key")
 		coll := keysColl(segment, name)
-		oldRaw, stored, err := org.Get(coll, keyName)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
+		// findKey reads the key being updated, writing the 404 when there is
+		// no such key and reporting false when the request is answered.
+		findKey := func() (oldRaw []byte, stored, found bool) {
+			oldRaw, stored, err := org.Get(coll, keyName)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return nil, false, false
+			}
+			if !stored && keyName != defaultKeyName {
+				writeError(w, http.StatusNotFound, "Cannot find key "+keyName)
+				return nil, false, false
+			}
+			return oldRaw, stored, true
 		}
-		if !stored && keyName != defaultKeyName {
-			writeError(w, http.StatusNotFound, "Cannot find key "+keyName)
+		if _, _, found := findKey(); !found {
 			return
 		}
 		privateKey := ""
 		if createKey {
-			pub, priv, err := generateKeyPair()
+			pub, priv, err := a.generateKeyPair(r.Context())
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
 			body["public_key"], privateKey = pub, priv
+		}
+
+		// The checks above may be stale by now (key generation takes a
+		// while), so they are made again where the writes are ordered against
+		// deleting or renaming the actor.
+		unlock := a.membership.RLock(org.Name())
+		defer unlock()
+		actor, ok := loadActor(w, org, segment, name)
+		if !ok {
+			return
+		}
+		oldRaw, stored, found := findKey()
+		if !found {
+			return
+		}
+		if !createKey && a.refuseSameNameKey(w, segment, name, str(body["public_key"])) {
+			return
 		}
 
 		// Updating the synthetic default key stores it as a row, so it keeps the
@@ -510,8 +567,8 @@ func (a *API) putKey(segment string, scope scopeFunc) http.HandlerFunc {
 
 // generateKeyPair makes a new RSA key pair, returning the public half and the
 // private half as PEM.
-func generateKeyPair() (pub, priv string, err error) {
-	key, err := auth.GenerateKey()
+func (a *API) generateKeyPair(ctx context.Context) (pub, priv string, err error) {
+	key, err := a.newKey(ctx)
 	if err != nil {
 		return "", "", errors.New("key generation failed")
 	}
@@ -529,6 +586,10 @@ func (a *API) deleteKey(segment string, scope scopeFunc) http.HandlerFunc {
 			return
 		}
 		name, keyName := r.PathValue("name"), r.PathValue("key")
+		// Shared, from the existence check through the writes, so a delete
+		// of the actor cannot land in between and have its record re-created.
+		unlock := a.membership.RLock(org.Name())
+		defer unlock()
 		actor, ok := loadActor(w, org, segment, name)
 		if !ok {
 			return

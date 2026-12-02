@@ -13,7 +13,9 @@
 package store
 
 import (
+	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -23,6 +25,9 @@ var (
 	ErrConflict = errors.New("store: already exists")
 	// ErrNotFound is returned when a requested object does not exist.
 	ErrNotFound = errors.New("store: not found")
+	// ErrOrgNotFound is returned by a write into an organization that does
+	// not exist (or no longer does).
+	ErrOrgNotFound = errors.New("store: organization not found")
 )
 
 // Store holds every organization's data plus a global space for server-level
@@ -30,18 +35,22 @@ var (
 // facade over a Backend.
 type Store struct {
 	backend Backend
-	// groupsGen advances whenever any organization's "groups" collection is
-	// written. The authorization layer caches a reverse index of group
-	// membership and uses this to know when to rebuild it. It lives here, at the
-	// single point every write passes through, rather than being bumped by each
-	// caller that happens to write a group — several packages do, and a missed
-	// call site would mean silently stale authorization.
+	// groupsGens holds, per organization, a counter that advances whenever
+	// that organization's "groups" collection is written. The authorization
+	// layer caches a reverse index of group membership per organization and
+	// uses its counter to know when to rebuild it. It lives here, at the single
+	// point every write passes through, rather than being bumped by each caller
+	// that happens to write a group — several packages do, and a missed call
+	// site would mean silently stale authorization.
 	//
-	// It is deliberately store-wide rather than per-organization: a group write
-	// in one org needlessly invalidates another's index, but group writes are
-	// rare (membership changes, not check-ins) and over-invalidation only costs
-	// a rebuild, while under-invalidation would be a correctness bug.
-	groupsGen *atomic.Uint64
+	// It is per organization so that a group write in one org, which any of
+	// its admins can make as often as they like, never invalidates another
+	// org's index.
+	groupsGens *genTable
+	// txGroups is set on a transaction's view and records the organizations
+	// whose groups the transaction writes; Tx advances their counters again
+	// once it ends (see Tx).
+	txGroups *orgSet
 	// watch holds the registered write observers; events is where this Store's
 	// writes are delivered — the observers directly, or a transaction buffer
 	// that releases them on commit.
@@ -54,7 +63,23 @@ type Store struct {
 	counts *Counts
 	// now is the clock writes are stamped with (see Meta).
 	now func() time.Time
+	// gate orders writes against TxExclusive (see writeGate). It is nil on a
+	// transaction's view, whose writes are covered by the transaction's hold.
+	gate *sync.RWMutex
 }
+
+// The write gate.
+//
+// A write is committed to the backend first and reported to observers after,
+// so for a moment a derived index lacks a write the store already holds. A
+// reader that must not act on a stale index (a rename, which rewrites every
+// reference to a name and finds them through one) needs that moment closed.
+// Every write that reports events therefore holds the gate shared from before
+// its backend write through its observers (a transaction, from before it
+// begins through the release of its buffered events), and TxExclusive holds
+// it exclusively: inside it, every committed write has been observed and no
+// other write can commit. Observers run inside the shared hold, so they must
+// not write to the store, which they never may anyway.
 
 // Counts tallies store operations since start.
 type Counts struct {
@@ -77,8 +102,9 @@ func New() *Store {
 func NewWithBackend(b Backend) *Store {
 	w := &watchers{}
 	return &Store{
-		backend: b, groupsGen: new(atomic.Uint64),
+		backend: b, groupsGens: &genTable{m: map[string]*atomic.Uint64{}},
 		watch: w, events: w, counts: &Counts{}, now: time.Now,
+		gate: new(sync.RWMutex),
 	}
 }
 
@@ -89,12 +115,21 @@ func (s *Store) SetClock(now func() time.Time) { s.now = now }
 
 // org returns a handle on the named org (or the global space for "").
 func (s *Store) org(name string) *Org {
-	return &Org{backend: s.backend, name: name, groupsGen: s.groupsGen, events: s.events, counts: s.counts, now: s.now}
+	return &Org{backend: s.backend, name: name, groupsGen: s.groupsGens.get(name), txGroups: s.txGroups, events: s.events, counts: s.counts, now: s.now, gate: s.gate}
 }
 
 // Backend returns the underlying Backend, for callers (e.g. the server) that need
 // to close it or pass it to a transaction.
 func (s *Store) Backend() Backend { return s.backend }
+
+// Ping checks the backend is reachable (see Pinger). A backend with nothing to
+// check reports nil.
+func (s *Store) Ping(ctx context.Context) error {
+	if p, ok := s.backend.(Pinger); ok {
+		return p.Ping(ctx)
+	}
+	return nil
+}
 
 // Close releases the underlying backend's resources (e.g. the SQLite handle).
 func (s *Store) Close() error { return s.backend.Close() }
@@ -107,9 +142,20 @@ func (s *Store) Global() *Org {
 
 // CreateOrg creates a new, empty organization. It returns ErrConflict if an
 // organization with the same name already exists.
+//
+// The new organization starts empty, whatever was ever stored under its name:
+// the backend discards any such rows, and derived indexes are told to drop
+// anything they hold for it, with the same org-wide event a deletion sends.
 func (s *Store) CreateOrg(name string) (*Org, error) {
+	if s.gate != nil {
+		s.gate.RLock()
+		defer s.gate.RUnlock()
+	}
 	if err := s.backend.CreateOrg(name); err != nil {
 		return nil, err
+	}
+	if s.events != nil {
+		s.events.emit(Event{Org: name, Deleted: true})
 	}
 	return s.org(name), nil
 }
@@ -128,6 +174,10 @@ func (s *Store) Org(name string) (*Org, bool, error) {
 
 // DeleteOrg removes an organization, reporting whether it existed.
 func (s *Store) DeleteOrg(name string) (bool, error) {
+	if s.gate != nil {
+		s.gate.RLock()
+		defer s.gate.RUnlock()
+	}
 	existed, err := s.backend.DeleteOrg(name)
 	if err == nil && existed && s.events != nil {
 		// An org-wide drop, reported with no collection: derived indexes must
@@ -150,18 +200,92 @@ func (s *Store) ListOrgs() ([]string, error) {
 // (e.g. creating an organization). The *Store passed to fn must not be used after
 // fn returns.
 func (s *Store) Tx(fn func(tx *Store) error) error {
+	if s.gate != nil {
+		s.gate.RLock()
+		defer s.gate.RUnlock()
+	}
+	return s.tx(fn)
+}
+
+// TxExclusive is Tx with every other write held off (see the write gate):
+// when fn runs, every write committed before it has been reported to the
+// observers, and none can commit until it returns. fn must not write through
+// any handle but its own transaction's, which would wait on itself.
+func (s *Store) TxExclusive(fn func(tx *Store) error) error {
+	if s.gate != nil {
+		s.gate.Lock()
+		defer s.gate.Unlock()
+	}
+	return s.tx(fn)
+}
+
+func (s *Store) tx(fn func(tx *Store) error) error {
 	// The transaction view shares the generation counter, so a group written
 	// inside a transaction still invalidates the cached index. Its events are
 	// buffered and only released if the transaction commits, so an index never
 	// sees a write that was rolled back.
+	//
+	// That bump is not enough on its own: the write is invisible outside the
+	// transaction until it commits, so an index built meanwhile records the
+	// advanced generation but reads the groups as they were, and would be kept
+	// as current. The generation of every org whose groups it wrote therefore
+	// advances again once the transaction has ended, committed or not.
 	buf := &txBuffer{}
+	wroteGroups := &orgSet{}
 	err := s.backend.Tx(func(b Backend) error {
-		return fn(&Store{backend: b, groupsGen: s.groupsGen, watch: s.watch, events: buf, counts: s.counts, now: s.now})
+		return fn(&Store{backend: b, groupsGens: s.groupsGens, txGroups: wroteGroups, watch: s.watch, events: buf, counts: s.counts, now: s.now})
 	})
+	for _, name := range wroteGroups.names() {
+		s.groupsGens.get(name).Add(1)
+	}
 	if err == nil {
 		buf.flushTo(s.events)
 	}
 	return err
+}
+
+// genTable holds a groups generation counter per organization name. A
+// counter is never dropped, so it only ever advances, even across deleting
+// and re-creating an org of the same name.
+type genTable struct {
+	mu sync.Mutex
+	m  map[string]*atomic.Uint64
+}
+
+func (g *genTable) get(org string) *atomic.Uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	c, ok := g.m[org]
+	if !ok {
+		c = new(atomic.Uint64)
+		g.m[org] = c
+	}
+	return c
+}
+
+// orgSet is a set of organization names, safe for concurrent use.
+type orgSet struct {
+	mu sync.Mutex
+	m  map[string]struct{}
+}
+
+func (s *orgSet) add(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.m == nil {
+		s.m = map[string]struct{}{}
+	}
+	s.m[name] = struct{}{}
+}
+
+func (s *orgSet) names() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.m))
+	for name := range s.m {
+		out = append(out, name)
+	}
+	return out
 }
 
 // Org is a handle to a single organization's collection of objects. The empty
@@ -170,6 +294,7 @@ type Org struct {
 	backend   Backend
 	name      string
 	groupsGen *atomic.Uint64
+	txGroups  *orgSet
 	// events is where this handle's writes are reported: the registered
 	// observers directly, or a transaction buffer that releases them on commit.
 	events emitter
@@ -178,6 +303,8 @@ type Org struct {
 	// the actor set with As.
 	now func() time.Time
 	by  string
+	// gate is the store's write gate, or nil on a transaction's view.
+	gate *sync.RWMutex
 }
 
 // As returns a handle on the same org whose writes record actor (such as
@@ -230,15 +357,23 @@ const groupsColl = "groups"
 // noteWrite advances the groups generation if coll is the groups collection.
 // It runs after the write has landed: a reader that samples the generation
 // before building an index and finds it unchanged afterwards is guaranteed to
-// have seen that write, so the cache can never latch onto stale data.
+// have seen that write, so the cache can never latch onto stale data. Inside a
+// transaction the write has landed only for the transaction, so Tx advances
+// the generation again when it ends.
 func (o *Org) noteWrite(coll string) {
-	if coll == groupsColl && o.groupsGen != nil {
+	if coll != groupsColl {
+		return
+	}
+	if o.groupsGen != nil {
 		o.groupsGen.Add(1)
+	}
+	if o.txGroups != nil {
+		o.txGroups.add(o.name)
 	}
 }
 
-// GroupsGeneration reports a counter that advances whenever any organization's
-// groups are written. Sample it before reading groups; if it still matches
+// GroupsGeneration reports a counter that advances whenever this
+// organization's groups are written. Sample it before reading groups; if it still matches
 // after, whatever was derived from that read is current.
 func (o *Org) GroupsGeneration() uint64 {
 	if o.groupsGen == nil {
@@ -255,6 +390,10 @@ func (o *Org) Create(coll, key string, val []byte) error {
 	if o.counts != nil {
 		o.counts.Writes.Add(1)
 	}
+	if o.gate != nil {
+		o.gate.RLock()
+		defer o.gate.RUnlock()
+	}
 	err := o.backend.Create(o.name, coll, key, val, o.stamp())
 	if err == nil {
 		o.note(coll, key, val, false)
@@ -266,6 +405,10 @@ func (o *Org) Create(coll, key string, val []byte) error {
 func (o *Org) Put(coll, key string, val []byte) error {
 	if o.counts != nil {
 		o.counts.Writes.Add(1)
+	}
+	if o.gate != nil {
+		o.gate.RLock()
+		defer o.gate.RUnlock()
 	}
 	err := o.backend.Put(o.name, coll, key, val, o.stamp())
 	if err == nil {
@@ -282,15 +425,27 @@ func (o *Org) Get(coll, key string) ([]byte, bool, error) {
 	return o.backend.Get(o.name, coll, key)
 }
 
-// View returns the value at coll/key. It is retained for callers on read paths
-// that previously used a zero-copy read; with the pluggable backend it returns an
-// owned copy just like Get (the no-copy optimization is internal to the memory
-// backend's Range). Callers must still treat the result as read-only.
+// View returns the value at coll/key for a caller that only reads it. The
+// result is read-only: it may be the stored value itself (the memory backend
+// lends it rather than copying a node of tens of kilobytes on every check-in),
+// so writing into it would change what every later reader sees. It may be kept
+// after the call: a stored value is never written in place, a later write
+// replaces it. Use Get for a slice the caller may modify.
 func (o *Org) View(coll, key string) ([]byte, bool, error) {
 	if o.counts != nil {
 		o.counts.Reads.Add(1)
 	}
+	if v, ok := o.backend.(viewer); ok {
+		return v.view(o.name, coll, key)
+	}
 	return o.backend.Get(o.name, coll, key)
+}
+
+// viewer is a Backend that can lend a stored value without copying it, for
+// View. A backend implements it only if it never writes a stored value in
+// place.
+type viewer interface {
+	view(org, coll, key string) ([]byte, bool, error)
 }
 
 // Range calls fn for each key/value in coll. The raw slice passed to fn is
@@ -309,6 +464,10 @@ func (o *Org) Range(coll string, fn func(key string, raw []byte) bool) error {
 func (o *Org) Delete(coll, key string) ([]byte, bool, error) {
 	if o.counts != nil {
 		o.counts.Deletes.Add(1)
+	}
+	if o.gate != nil {
+		o.gate.RLock()
+		defer o.gate.RUnlock()
 	}
 	old, existed, err := o.backend.Delete(o.name, coll, key)
 	if err == nil && existed {
@@ -334,10 +493,17 @@ func (o *Org) Blob(checksum string) ([]byte, bool, error) {
 	return o.backend.Blob(o.name, checksum)
 }
 
-// BlobView returns the blob stored under checksum. Like View it now returns an
-// owned copy; callers must treat it as read-only.
-func (o *Org) BlobView(checksum string) ([]byte, bool, error) {
-	return o.backend.Blob(o.name, checksum)
+// BlobView returns the blob stored under checksum for a caller that only reads
+// it, and a release func to call once the caller is done with the bytes (also
+// when ok is false). The result is read-only: a BlobViewer backend lends it or
+// shares it between concurrent readers rather than copying a file of up to the
+// file-store's size limit for each one.
+func (o *Org) BlobView(checksum string) (data []byte, release func(), ok bool, err error) {
+	if v, isViewer := o.backend.(BlobViewer); isViewer {
+		return v.ViewBlob(o.name, checksum)
+	}
+	data, ok, err = o.backend.Blob(o.name, checksum)
+	return data, func() {}, ok, err
 }
 
 // HasBlob reports whether a blob with the given checksum has been uploaded.

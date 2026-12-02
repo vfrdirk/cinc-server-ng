@@ -111,8 +111,15 @@ server's clock synchronized.
 ### 3. Health checks and draining
 
 - Health check: `GET /_status`. No authentication. Returns `200` with
-  `{"status":"pong",...}` when serving, and `503` with `{"status":"draining"}`
-  while shutting down.
+  `{"status":"pong",...}` when serving, `500` with `{"status":"fail",...}` when
+  the store does not answer a ping within 400 ms (for example a closed or
+  unreadable SQLite database), and `503` with `{"status":"draining"}` while
+  shutting down. The body has Chef Infra Server's shape: `upstreams` reports
+  `chef_sql` (the store backend), `chef_solr` (the in-process search index) and
+  `oc_chef_authz` (in-process authorization) as `pong` or `fail`; `keygen` is
+  all zeros, since keys are generated per request rather than from a
+  pre-generated pool; `indexing.mode` is `inline`, since writes update the
+  search index before the request returns.
 - `--shutdown-delay` (default `0`): on `SIGTERM` or `SIGINT`, the server first
   drains. `/_status` starts failing so the load balancer takes it out of
   rotation, every other request is still served, and each connection is closed
@@ -135,9 +142,21 @@ server's clock synchronized.
 - The server allows 10 s to receive request headers and sets no overall
   request timeout, so large cookbook transfers on slow links complete. Don't
   set a short overall timeout on the proxy either.
-- Request bodies are capped at 1 GiB. Raise the proxy's limit to match what
-  your largest cookbook file needs. nginx defaults to 1 MiB, which rejects
-  ordinary cookbook uploads with `413`.
+- Request bodies are on a clock, `--body-timeout` (default `2m`). An API body
+  is read before its signature is checked, so it must arrive whole within that
+  time, or the connection is closed; a full 2,000,000-byte body needs about
+  130 kbit/s. A cookbook file upload has no overall limit and is closed only
+  after it sends nothing for that long, like nginx's `client_body_timeout`.
+  A negative value turns this off.
+- `--max-connections` (default `0`, no limit) caps the client connections held
+  open at once; more wait in the listen backlog until one closes. If you set
+  it, leave room for your fleet's concurrent chef-client runs plus the load
+  balancer's kept-alive connections, and keep it below the process's open file
+  limit.
+- API request bodies are capped at 2,000,000 bytes (`--max-request-size`) and
+  cookbook files at 250 MiB (`--max-file-size`), Chef Infra Server's defaults;
+  larger ones get `413`. Set the proxy's limit to at least the file cap. nginx
+  defaults to 1 MiB, which rejects ordinary cookbook uploads with `413`.
 
 ### nginx
 
@@ -155,7 +174,7 @@ server {
     ssl_certificate     /etc/letsencrypt/live/chef.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/chef.example.com/privkey.pem;
 
-    client_max_body_size 1g;
+    client_max_body_size 250m;
 
     location / {
         proxy_pass http://cinc;            # no trailing slash: keep the path as signed
@@ -182,7 +201,7 @@ obtains and renews the certificate itself:
 ```caddy
 chef.example.com {
     request_body {
-        max_size 1GB
+        max_size 250MiB
     }
     reverse_proxy 127.0.0.1:8889
 }
@@ -231,11 +250,42 @@ cinc-server-ng --storage sqlite --db /data/cinc.db \
 - The admin key and the webui key rotate independently. To rotate the webui
   key, generate a new pair, replace both files, and restart both processes.
 
+Without `--webui-key`, the webui key is whichever keys `pivotal` can sign
+with at the moment of each request: its unexpired keys, as
+`GET /users/pivotal/keys` lists them, and only while `pivotal` is the
+superuser. Rotating `pivotal`'s key through the keys API therefore rotates
+the webui key too: the old key stops working for the console at once, and
+the console must be given the new private key.
+
+`--key-out` writes the private key the server bootstrapped `pivotal` with,
+the only one it holds. Once `pivotal` has replaced, deleted or let that key
+expire, `--key-out` leaves the file as it is and prints a warning rather
+than write a key that no longer authenticates; keep the new key yourself.
+
 ### Create a user to log in as
 
 The console logs users in with a password, which it checks with
 `POST /authenticate_user`. A fresh server has only `pivotal`, which has a key
-but no password. So first create a user, as `pivotal`, with
+but no password. The simplest fix is to have the server create the first
+admin at startup:
+
+```sh
+cinc-server-ng --storage sqlite --db /data/cinc.db --orgs myorg \
+  --webui-key /data/webui_pub.pem --key-out /data/pivotal.pem \
+  --bootstrap-user alice --bootstrap-password-file /run/secrets/alice
+```
+
+`alice` is created with that password, joins the global `server-admins` group
+(so she can create users and organizations) and becomes a member and admin of
+every `--orgs` org. The password comes from the file (one trailing newline is
+dropped) or from `CINC_SERVER_NG_BOOTSTRAP_PASSWORD`; there is no password
+flag. Set `--bootstrap-email` for a real address (the default is
+`alice@localhost.localdomain`). On every later start the user is left as it is,
+so a password changed through the console or `cinc user password` survives a
+restart; only the memberships are re-applied. `--key-out` is still how you get
+`pivotal`'s key.
+
+Or create users by hand, as `pivotal`, with
 [cinc-cli](https://github.com/cinc-project/cinc-cli) (or the equivalent `knife`
 commands):
 

@@ -51,11 +51,20 @@ type cliFlags struct {
 	statsUser      string
 	statsPassword  string
 
+	bootstrapUser         string
+	bootstrapPasswordFile string
+	bootstrapPassword     string // from CINC_SERVER_NG_BOOTSTRAP_PASSWORD
+	bootstrapEmail        string
+
 	tlsCert         string
 	tlsKey          string
 	externalURL     string
 	shutdownDelay   time.Duration
 	shutdownTimeout time.Duration
+	maxRequestSize  int64
+	maxFileSize     int64
+	bodyTimeout     time.Duration
+	maxConnections  int
 }
 
 // hiddenFlags are registered and functional but omitted from usage/help output
@@ -77,7 +86,7 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 	fs.BoolVar(&f.enforceACLs, "enforce-acls", true, "enforce object ACLs and group membership; pass --enforce-acls=false for a permissive server")
 	fs.StringVar(&f.repo, "repo", "", "path to a chef-repo to load into the first org at startup")
 	fs.StringVar(&f.state, "state", "", "path to a full server-state directory to load at startup")
-	fs.StringVar(&f.webuiKey, "webui-key", "", "path to a webui public/private key for X-Ops-Request-Source: web impersonation (defaults to the admin key)")
+	fs.StringVar(&f.webuiKey, "webui-key", "", "path to a webui public/private key for X-Ops-Request-Source: web impersonation (defaults to the admin user's current keys)")
 	fs.StringVar(&f.storage, "storage", envOr("CINC_SERVER_NG_STORAGE", "memory"), "storage backend: memory (ephemeral), sqlite (durable, one file) or postgres (durable, shareable by several servers)")
 	fs.StringVar(&f.db, "db", os.Getenv("CINC_SERVER_NG_DB"), "sqlite database file path, or postgres connection string postgres://user:pass@host/db (required for --storage sqlite or postgres; CINC_SERVER_NG_DB keeps a password off the command line)")
 	fs.BoolVar(&f.groupCommit, "sqlite-group-commit", true, "batch concurrent sqlite writes into shared transactions: much higher write throughput and far better tail latency under fleet load, at a few microseconds more on a serialized single-client write; pass --sqlite-group-commit=false to opt out")
@@ -91,6 +100,13 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 	fs.StringVar(&f.externalURL, "external-url", os.Getenv("CINC_SERVER_NG_EXTERNAL_URL"), "public scheme://host[:port] used in every URL the server returns (default: derived from each request's Host and X-Forwarded-Proto)")
 	fs.DurationVar(&f.shutdownDelay, "shutdown-delay", 0, "on SIGTERM/SIGINT, fail /_status with 503 and keep serving for this long before stopping, so a load balancer drains this instance first (a second signal skips the wait)")
 	fs.DurationVar(&f.shutdownTimeout, "shutdown-timeout", 30*time.Second, "how long to wait for in-flight requests when stopping before cutting them off")
+	fs.Int64Var(&f.maxRequestSize, "max-request-size", server.DefaultMaxBodyBytes, "largest API request body, in bytes, accepted (413 above it, as opscode_erchef['max_request_size']); negative for no limit")
+	fs.Int64Var(&f.maxFileSize, "max-file-size", server.DefaultMaxFileStoreBytes, "largest cookbook file, in bytes, accepted at the file store (413 above it); negative for no limit")
+	fs.DurationVar(&f.bodyTimeout, "body-timeout", server.DefaultBodyTimeout, "how long a client may take to send an API request body, which is read before its signature is checked; a cookbook file upload is instead cut off only after sending nothing for this long. Negative for no limit")
+	fs.IntVar(&f.maxConnections, "max-connections", 0, "most client connections held open at once; more wait to be accepted until one closes. 0 for no limit")
+	fs.StringVar(&f.bootstrapUser, "bootstrap-user", "", "create this user at startup as the first console admin: a password user in server-admins and a member and admin of every --orgs org. Its password comes from --bootstrap-password-file or CINC_SERVER_NG_BOOTSTRAP_PASSWORD. If the user already exists (a restart on --storage sqlite), its password and profile are left unchanged and only its memberships are ensured, and only if it is the user the bootstrap created")
+	fs.StringVar(&f.bootstrapPasswordFile, "bootstrap-password-file", "", "file holding the --bootstrap-user password (one trailing newline is dropped); takes precedence over CINC_SERVER_NG_BOOTSTRAP_PASSWORD")
+	fs.StringVar(&f.bootstrapEmail, "bootstrap-email", "", "email address for --bootstrap-user (default \"<user>@localhost.localdomain\")")
 	fs.BoolVar(&f.initOnly, "init", false, "seed the store (bootstrap plus any configured seed) and exit without serving; use to pre-bake a SQLite database")
 
 	fs.Usage = func() {
@@ -121,6 +137,8 @@ func parseFlags(args []string, out io.Writer) (*cliFlags, error) {
 	if f.statsPassword == "" {
 		f.statsPassword = os.Getenv("CINC_SERVER_NG_STATS_PASSWORD")
 	}
+	// Like the stats password, read after parsing so it never shows in --help.
+	f.bootstrapPassword = os.Getenv("CINC_SERVER_NG_BOOTSTRAP_PASSWORD")
 	return &f, nil
 }
 
@@ -152,6 +170,12 @@ func run(args []string, out io.Writer) error {
 		}
 	}
 
+	if f.bootstrapPasswordFile != "" {
+		if f.bootstrapPassword, err = readPasswordFile(f.bootstrapPasswordFile); err != nil {
+			return fmt.Errorf("read bootstrap password file: %w", err)
+		}
+	}
+
 	// ACL enforcement requires an authenticated actor. --no-auth on its own simply
 	// turns off the default-on enforcement; but explicitly asking for both is a
 	// contradiction we fail loudly on rather than silently dropping enforcement.
@@ -162,33 +186,20 @@ func run(args []string, out io.Writer) error {
 		f.enforceACLs = false
 	}
 
-	srv, err := server.New(server.Options{
-		Addr:        f.addr,
-		Orgs:        splitCSV(f.orgsCSV),
-		AdminName:   f.admin,
-		DisableAuth: f.noAuth,
-		EnforceACL:  f.enforceACLs,
-		Repo:        f.repo,
-		StatePath:   f.state,
-		WebUIKey:    webuiKey,
-		Storage:     f.storage,
-		DB:          f.db,
-
-		StatsUser:     f.statsUser,
-		StatsPassword: f.statsPassword,
-
-		SQLiteGroupCommit: f.groupCommit,
-
-		ExternalURL: f.externalURL,
-		TLSCertFile: f.tlsCert,
-		TLSKeyFile:  f.tlsKey,
-	})
+	srv, err := server.New(f.serverOptions(webuiKey))
 	if err != nil {
 		return err
 	}
 	// The admin key is available right after New (before Start), so --key-out and
 	// --init both work without binding a listener.
-	if f.keyFile != "" {
+	// The server holds only the private key it bootstrapped the admin with. If
+	// the admin has since replaced, deleted or let that key expire, it no
+	// longer authenticates, and the file is left as it is (it may hold the
+	// operator's copy of the new key) rather than overwritten with a dead one.
+	if f.keyFile != "" && !srv.AdminKeyCurrent() {
+		fmt.Fprintf(out, "WARNING: admin key not written to %s: %q no longer holds the key it was bootstrapped with (rotated, deleted or expired through the keys API)\n",
+			f.keyFile, srv.AdminName())
+	} else if f.keyFile != "" {
 		if err := os.WriteFile(f.keyFile, srv.AdminKey(), 0o600); err != nil {
 			return fmt.Errorf("write key file: %w", err)
 		}
@@ -233,7 +244,7 @@ func run(args []string, out io.Writer) error {
 	statsUser, statsPassword := srv.StatsCredentials()
 	fmt.Fprintln(out, statsBanner(statsUser, statsPassword, f.statsPassword == "", f.noAuth))
 	if !f.noAuth {
-		webuiSrc := "admin key"
+		webuiSrc := "the admin user's current keys"
 		if f.webuiKey != "" {
 			webuiSrc = f.webuiKey
 		}
@@ -242,6 +253,11 @@ func run(args []string, out io.Writer) error {
 
 	if f.externalURL != "" {
 		fmt.Fprintf(out, "  external url: %s\n", f.externalURL)
+	}
+	if w := srv.BootstrapWarning(); w != "" {
+		fmt.Fprintf(out, "  WARNING: %s\n", w)
+	} else if f.bootstrapUser != "" {
+		fmt.Fprintf(out, "  bootstrap user: %s (server-admin, admin of %s)\n", f.bootstrapUser, f.orgsCSV)
 	}
 
 	sigs := make(chan os.Signal, 2)
@@ -300,6 +316,21 @@ func envOr(key, def string) string {
 	return def
 }
 
+// readPasswordFile reads a password from path, dropping one trailing newline
+// ("\n" or "\r\n") so a file written with echo works. Anything else, including
+// surrounding spaces, is part of the password.
+func readPasswordFile(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	s := string(raw)
+	if t, ok := strings.CutSuffix(s, "\r\n"); ok {
+		return t, nil
+	}
+	return strings.TrimSuffix(s, "\n"), nil
+}
+
 func splitCSV(s string) []string {
 	var out []string
 	for part := range strings.SplitSeq(s, ",") {
@@ -336,4 +367,38 @@ func enforceState(enabled bool) string {
 		return "enabled"
 	}
 	return "permissive"
+}
+
+// serverOptions maps the parsed flags onto server.Options.
+func (f *cliFlags) serverOptions(webuiKey []byte) server.Options {
+	return server.Options{
+		Addr:        f.addr,
+		Orgs:        splitCSV(f.orgsCSV),
+		AdminName:   f.admin,
+		DisableAuth: f.noAuth,
+		EnforceACL:  f.enforceACLs,
+		Repo:        f.repo,
+		StatePath:   f.state,
+		WebUIKey:    webuiKey,
+		Storage:     f.storage,
+		DB:          f.db,
+
+		StatsUser:     f.statsUser,
+		StatsPassword: f.statsPassword,
+
+		BootstrapUser:     f.bootstrapUser,
+		BootstrapPassword: f.bootstrapPassword,
+		BootstrapEmail:    f.bootstrapEmail,
+
+		SQLiteGroupCommit: f.groupCommit,
+
+		ExternalURL: f.externalURL,
+		TLSCertFile: f.tlsCert,
+		TLSKeyFile:  f.tlsKey,
+
+		MaxBodyBytes:      f.maxRequestSize,
+		MaxFileStoreBytes: f.maxFileSize,
+		BodyTimeout:       f.bodyTimeout,
+		MaxConnections:    f.maxConnections,
+	}
 }

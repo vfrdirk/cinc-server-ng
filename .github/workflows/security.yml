@@ -15,13 +15,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0 # full history so PR scans are diff-aware
       - uses: mondoohq/actions/xgrep@09a474d3d0da5e11449067957244f156a36bed62 # v14.0.0
         with:
           # Report-only to start: findings land in the Security tab without
           # blocking merges. Tighten to "error" once the baseline is triaged.
           fail-on: off
-      - uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         if: always()
         with:
           sarif_file: results.sarif

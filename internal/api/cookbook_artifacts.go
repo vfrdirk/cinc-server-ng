@@ -126,18 +126,26 @@ func (a *API) putArtifactVersion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	for _, sum := range manifestChecksums(m) {
-		has, err := org.HasBlob(sum)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if !has {
-			writeError(w, http.StatusBadRequest, "Manifest has a checksum that hasn't been uploaded: "+sum)
-			return
-		}
+	// The first identifier of a name creates the artifact, whose ACL every
+	// later identifier shares (erchef keeps one authz id per name).
+	isNew, err := a.isNewObject(org, "cookbook_artifacts", name)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
-	if err := org.Put("cookbook_artifacts", cookbookKey(name, ident), raw); err != nil {
+	if !a.withBlobRefs(org, func() bool {
+		if !requireBlobs(w, org, m) {
+			return false
+		}
+		if err := org.Put("cookbook_artifacts", cookbookKey(name, ident), raw); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return false
+		}
+		return true
+	}) {
+		return
+	}
+	if err := a.grantCreatorIfNew(r, org, "cookbook_artifacts", name, isNew); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -166,7 +174,7 @@ func (a *API) deleteArtifactVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	var m map[string]any
 	if json.Unmarshal(raw, &m) == nil {
-		if err := gcOrphanedBlobs(org, manifestChecksums(m)); err != nil {
+		if err := a.gcOrphanedBlobs(org, manifestChecksums(m)); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}

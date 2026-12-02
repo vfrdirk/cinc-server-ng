@@ -73,10 +73,26 @@ func (a *API) createDataBag(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Field 'name' invalid")
 		return
 	}
+	// Item rows are keyed by the bag's name alone. One written while an
+	// earlier bag of this name was being deleted would otherwise appear in
+	// the new bag, so any left over goes before the bag exists.
+	if _, ok, err := org.Get(dataBagsColl, name); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	} else if !ok {
+		if err := deleteDataBagItems(org, name); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
 	if err := org.Create(dataBagsColl, name, mustEncode(map[string]any{"name": name})); errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "Data bag already exists")
 		return
 	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := a.grantCreator(r, org, "data", name); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -89,31 +105,34 @@ func (a *API) deleteDataBag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bag := r.PathValue("bag")
+	if _, ok, err := org.Get(dataBagsColl, bag); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	} else if !ok {
+		writeError(w, http.StatusNotFound, notFoundMessage(dataBagsColl, bag))
+		return
+	}
+	// Everything that names the bag goes before the bag itself, as for actors
+	// and groups: items and the ACL are keyed by the bag's name alone, and
+	// while the record stands the name cannot be created again over them. A
+	// failure part-way leaves a bag that still exists, whose delete can simply
+	// be retried.
+	if err := deleteDataBagItems(org, bag); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// Items share the bag's ACL, so the bag's is the only one to drop.
+	if err := deleteACL(org, "data", bag); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	raw, ok, err := org.Delete(dataBagsColl, bag)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if !ok {
-		writeError(w, http.StatusNotFound, "Cannot find data bag "+bag)
-		return
-	}
-	// Remove the bag's items too.
-	items := dataBagItemsColl(bag)
-	ids, err := org.Keys(items)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	for _, id := range ids {
-		if _, _, err := org.Delete(items, id); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
-	// Items share the bag's ACL, so the bag's is the only one to drop.
-	if err := deleteACL(org, "data", bag); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusNotFound, notFoundMessage(dataBagsColl, bag))
 		return
 	}
 	var doc map[string]any
@@ -126,15 +145,31 @@ func (a *API) deleteDataBag(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, doc)
 }
 
-// bagExists reports whether the named bag exists, writing a 404 if not.
-func (a *API) bagExists(w http.ResponseWriter, org *store.Org, bag string) bool {
+// deleteDataBagItems removes every item row stored under a bag's name.
+func deleteDataBagItems(org *store.Org, bag string) error {
+	items := dataBagItemsColl(bag)
+	ids, err := org.Keys(items)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, _, err := org.Delete(items, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// bagExists reports whether the named bag exists, writing a 404 carrying msg
+// if not. erchef words that 404 by route and method, so the caller supplies it.
+func (a *API) bagExists(w http.ResponseWriter, org *store.Org, bag, msg string) bool {
 	_, ok, err := org.Get(dataBagsColl, bag)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return false
 	}
 	if !ok {
-		writeError(w, http.StatusNotFound, "Cannot find data bag "+bag)
+		writeError(w, http.StatusNotFound, msg)
 		return false
 	}
 	return true
@@ -146,7 +181,7 @@ func (a *API) listDataBagItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bag := r.PathValue("bag")
-	if !a.bagExists(w, org, bag) {
+	if !a.bagExists(w, org, bag, dataBagNotFoundMessage(r.Method, bag)) {
 		return
 	}
 	ids, err := org.Keys(dataBagItemsColl(bag))
@@ -167,7 +202,7 @@ func (a *API) createDataBagItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bag := r.PathValue("bag")
-	if !a.bagExists(w, org, bag) {
+	if !a.bagExists(w, org, bag, dataBagNotFoundMessage(r.Method, bag)) {
 		return
 	}
 	raw, id, err := decodeItem(r)
@@ -199,7 +234,7 @@ func (a *API) getDataBagItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bag := r.PathValue("bag")
-	if !a.bagExists(w, org, bag) {
+	if !a.bagExists(w, org, bag, dataBagItemNotFoundMessage(r.Method, bag, r.PathValue("item"))) {
 		return
 	}
 	raw, ok, err := org.Get(dataBagItemsColl(bag), r.PathValue("item"))
@@ -208,7 +243,7 @@ func (a *API) getDataBagItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
-		writeError(w, http.StatusNotFound, "Cannot find data bag item "+r.PathValue("item"))
+		writeError(w, http.StatusNotFound, dataBagItemNotFoundMessage(r.Method, bag, r.PathValue("item")))
 		return
 	}
 	writeRaw(w, http.StatusOK, raw)
@@ -220,11 +255,11 @@ func (a *API) putDataBagItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bag := r.PathValue("bag")
-	if !a.bagExists(w, org, bag) {
+	if !a.bagExists(w, org, bag, dataBagItemNotFoundMessage(r.Method, bag, r.PathValue("item"))) {
 		return
 	}
 	item := r.PathValue("item")
-	if !exists(w, r, org, dataBagItemsColl(bag), item, "Cannot find data bag item "+item) {
+	if !exists(w, r, org, dataBagItemsColl(bag), item, dataBagItemNotFoundMessage(r.Method, bag, item)) {
 		return
 	}
 	raw, _, err := decodeItem(r)
@@ -245,7 +280,7 @@ func (a *API) deleteDataBagItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bag := r.PathValue("bag")
-	if !a.bagExists(w, org, bag) {
+	if !a.bagExists(w, org, bag, dataBagItemNotFoundMessage(r.Method, bag, r.PathValue("item"))) {
 		return
 	}
 	item := r.PathValue("item")
@@ -255,7 +290,7 @@ func (a *API) deleteDataBagItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
-		writeError(w, http.StatusNotFound, "Cannot find data bag item "+item)
+		writeError(w, http.StatusNotFound, dataBagItemNotFoundMessage(r.Method, bag, item))
 		return
 	}
 	writeRaw(w, http.StatusOK, wrapStoredDataBagItem(bag, item, raw))
