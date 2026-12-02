@@ -23,7 +23,7 @@ jobs:
       - name: golangci-lint
         run: |
           mkdir -p "$GO_CACHE_DIR/mod" "$GO_CACHE_DIR/build" "$GO_CACHE_DIR/lint"
-          GO_RUN="docker run --rm --user $(id -u):$(id -g) -v $PWD:/src -w /src -v $GO_CACHE_DIR/mod:/go/pkg/mod -v $GO_CACHE_DIR/build:/tmp/gocache -v $GO_CACHE_DIR/lint:/tmp/lintcache -e HOME=/tmp -e GOCACHE=/tmp/gocache -e GOLANGCI_LINT_CACHE=/tmp/lintcache -e GOFLAGS=-modcacherw"
+          GO_RUN="docker run --rm --user $(id -u):$(id -g) -v $PWD:/src -w /src -v $GO_CACHE_DIR/mod:/go/pkg/mod -v $GO_CACHE_DIR/build:/tmp/gocache -v $GO_CACHE_DIR/lint:/tmp/lintcache -e HOME=/tmp -e GOCACHE=/tmp/gocache -e GOLANGCI_LINT_CACHE=/tmp/lintcache -e GOFLAGS=-modcacherw -e GOPATH=/tmp/go -e GOMODCACHE=/go/pkg/mod"
           $GO_RUN $GO_IMAGE go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$GOLANGCI_VERSION run ./...
 
   go_test:
