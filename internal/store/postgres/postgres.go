@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/cinc-project/cinc-server-ng/internal/store"
+	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib" // registers the "pgx" database/sql driver
 )
 
@@ -104,6 +105,12 @@ type Backend struct {
 	db   *sql.DB
 	q    querier
 	inTx bool
+
+	// shares, set only on the top-level Backend, lets concurrent ViewBlob calls
+	// share one read of a blob. A Tx view instead records the blobs it writes in
+	// txBlobs, and Tx forgets their shared reads once the transaction commits.
+	shares  *blobShares
+	txBlobs *[]blobKey
 }
 
 // Option configures an optional Backend behavior at Open time.
@@ -138,7 +145,7 @@ func Open(dsn string, opts ...Option) (*Backend, error) {
 		_ = db.Close() // already failing; a close error adds nothing
 		return nil, fmt.Errorf("postgres: connect: %w", err)
 	}
-	b := &Backend{db: db, q: db}
+	b := &Backend{db: db, q: db, shares: newBlobShares()}
 	if err := applyMigrations(db, migrations); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -473,6 +480,7 @@ func (b *Backend) SetMeta(org, coll, key string, m store.Meta) error {
 }
 
 func (b *Backend) PutBlob(org, checksum string, data []byte) error {
+	defer b.blobWritten(blobKey{org, checksum})
 	org, checksum = encodeName(org), encodeName(checksum)
 	return orgWritten(b.q.Exec(orgGuard+`INSERT INTO blobs(org,checksum,content) SELECT $1,$2,$3`+orgExists+`
 ON CONFLICT (org,checksum) DO UPDATE SET content=EXCLUDED.content`, org, checksum, body(data)))
@@ -491,6 +499,32 @@ func (b *Backend) Blob(org, checksum string) ([]byte, bool, error) {
 	return content, true, nil
 }
 
+// ViewBlob implements store.BlobViewer. A read hands back a fresh copy of the
+// whole blob, so concurrent views of one blob share a single read rather than
+// holding a copy each for as long as their downloads take. A Tx view has no
+// shares and reads its own copy. Shares are per process: a write made through
+// another server is seen by the next view once the current ones are released.
+func (b *Backend) ViewBlob(org, checksum string) ([]byte, func(), bool, error) {
+	if b.shares == nil {
+		data, ok, err := b.Blob(org, checksum)
+		return data, func() {}, ok, err
+	}
+	return b.shares.view(blobKey{org, checksum}, func() ([]byte, bool, error) {
+		return b.Blob(org, checksum)
+	})
+}
+
+// blobWritten drops any shared read of k once a write to it is visible: on the
+// top-level Backend, right after the write; on a Tx view, when Tx commits.
+func (b *Backend) blobWritten(k blobKey) {
+	switch {
+	case b.shares != nil:
+		b.shares.forget(k)
+	case b.txBlobs != nil:
+		*b.txBlobs = append(*b.txBlobs, k)
+	}
+}
+
 func (b *Backend) HasBlob(org, checksum string) (bool, error) {
 	org, checksum = encodeName(org), encodeName(checksum)
 	var one int
@@ -502,6 +536,7 @@ func (b *Backend) HasBlob(org, checksum string) (bool, error) {
 }
 
 func (b *Backend) DeleteBlob(org, checksum string) error {
+	defer b.blobWritten(blobKey{org, checksum})
 	org, checksum = encodeName(org), encodeName(checksum)
 	_, err := b.q.Exec(`DELETE FROM blobs WHERE org=$1 AND checksum=$2`, org, checksum)
 	return err
@@ -510,6 +545,7 @@ func (b *Backend) DeleteBlob(org, checksum string) error {
 // CreateOrg records the org and, in the same transaction, discards any rows
 // held under its name, so the new org starts empty.
 func (b *Backend) CreateOrg(name string) error {
+	defer b.blobWritten(blobKey{org: name})
 	name = encodeName(name)
 	return b.atomic(func(q querier) error {
 		res, err := q.Exec(`INSERT INTO orgs(name) VALUES($1) ON CONFLICT (name) DO NOTHING`, name)
@@ -539,6 +575,7 @@ func dropRows(q querier, org string) error {
 // DeleteOrg removes the org and everything in it in one transaction, so a
 // failure partway cannot leave objects behind an org that no longer exists.
 func (b *Backend) DeleteOrg(name string) (bool, error) {
+	defer b.blobWritten(blobKey{org: name})
 	name = encodeName(name)
 	var existed bool
 	err := b.atomic(func(q querier) error {
@@ -581,19 +618,40 @@ func (b *Backend) HasOrg(name string) (bool, error) {
 // non-nil error rolls back and propagates it. The Backend passed to fn routes
 // every read and write through the transaction, so it observes its own writes
 // and nothing it writes is visible to other connections until commit.
+//
+// The transaction runs at REPEATABLE READ, so a read-modify-write cannot
+// commit over another writer's change to a row it read: PostgreSQL refuses the
+// write (or the commit) with a serialization failure, reported as
+// store.ErrConflict, as the in-memory transaction does.
 func (b *Backend) Tx(fn func(tx store.Backend) error) error {
 	if b.inTx {
 		return errors.New("postgres: Tx must not be entered recursively")
 	}
-	tx, err := b.db.Begin()
+	tx, err := b.db.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return err
 	}
-	if err := fn(&Backend{db: b.db, q: tx, inTx: true}); err != nil {
+	var written []blobKey
+	if err := fn(&Backend{db: b.db, q: tx, inTx: true, txBlobs: &written}); err != nil {
 		_ = tx.Rollback()
-		return err
+		return conflict(err)
 	}
-	return tx.Commit()
+	err = conflict(tx.Commit())
+	for _, k := range written {
+		b.blobWritten(k)
+	}
+	return err
+}
+
+// conflict reports a serialization failure or deadlock, PostgreSQL's way of
+// refusing a transaction that raced another writer, as store.ErrConflict,
+// keeping the database's message alongside it.
+func conflict(err error) error {
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && (pg.Code == "40001" || pg.Code == "40P01") {
+		return fmt.Errorf("%w: %s", store.ErrConflict, pg.Message)
+	}
+	return err
 }
 
 // atomic runs fn in a transaction, or directly on the current one when the
