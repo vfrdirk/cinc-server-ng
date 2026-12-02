@@ -1,10 +1,9 @@
 package server
 
 import (
-	"bytes"
 	"crypto/rsa"
 	"encoding/json"
-	"io"
+	"errors"
 	"math"
 	"net/http"
 	"net/url"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/cinc-project/cinc-server-ng/internal/api"
 	"github.com/cinc-project/cinc-server-ng/internal/auth"
+	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
 
@@ -42,7 +42,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		// knife/chef-client/cinc-client PUT/GET without signing them. cinc-server-ng
 		// reproduces that shape, so authorization rides on the URL — the grant
 		// the server issued, scoped to this org, checksum, and operation.
-		if org, checksum, ok := fileStorePath(r.URL.Path); ok {
+		if org, checksum, ok := fileStoreRequest(r); ok {
 			if err := auth.VerifyFileStore(s.fileStoreKey, org, checksum,
 				fileStoreOp(r.Method), r.URL.Query(), s.opts.Now()); err != nil {
 				unauthorized(w, err.Error())
@@ -52,16 +52,22 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			unauthorized(w, "could not read request body")
-			return
-		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
-
+		// Everything that can be judged from the headers is judged before the
+		// body is read, as erchef's malformed_request does: the signing
+		// headers, the clock, and the declared size. A request refused here
+		// costs no body read at all.
 		parsed, err := auth.Parse(r.Header)
 		if err != nil {
 			unauthorized(w, err.Error())
+			return
+		}
+		if err := s.checkSkew(parsed.Timestamp); err != nil {
+			unauthorized(w, err.Error())
+			return
+		}
+		limit := s.bodyLimit(r)
+		if limit > 0 && r.ContentLength > limit {
+			api.WriteTooLarge(w, "JSON", limit)
 			return
 		}
 
@@ -71,27 +77,56 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		// the webui key and run as that user. This mirrors Chef Infra Server's
 		// webui-key mechanism, which a console uses to honor each user's ACLs.
 		if strings.EqualFold(r.Header.Get("X-Ops-Request-Source"), "web") {
-			if err := auth.Verify(r.Method, wirePath(r.URL), body, parsed, r.Header.Get("X-Ops-Server-API-Version"), s.webuiPub); err != nil {
-				unauthorized(w, "Invalid webui signature for request source 'web'")
-				return
-			}
-			candidates, err := s.resolveAuth(r.URL.Path, parsed.UserID)
+			candidates, err := s.resolveAuth(r.URL.EscapedPath(), parsed.UserID)
 			if err != nil {
 				serverError(w, err)
 				return
 			}
-			if len(candidates) == 0 {
-				unauthorized(w, "Failed to authenticate as '"+parsed.UserID+"' via the web UI. Ensure the user exists.")
+			// As on the signed path below, the body is read and a signature
+			// checked whether or not a user answers to the name: see
+			// authFailed for why.
+			body, ok := readSignedBody(w, r)
+			if !ok {
+				return
+			}
+			prepared, err := auth.Prepare(r.Method, wirePath(r.URL), body, parsed, r.Header.Get("X-Ops-Server-API-Version"))
+			if err != nil {
+				s.authFailed(w, r, parsed.UserID, "web UI signature did not verify against the webui key")
 				return
 			}
 			// erchef's select_user_or_webui_key: web requests are user based,
-			// so of a same-named user and client the user is the actor.
-			actor := candidates[0].actor
-			actor.ViaWebUI = true
-			if err := s.checkSkew(parsed.Timestamp); err != nil {
-				unauthorized(w, err.Error())
+			// so of a same-named user and client the user is the actor
+			// (resolveAuth lists it first). erchef takes whichever requestor
+			// comes first, so a name only a client can sign with (no user, or
+			// a user with no unexpired key, which erchef's keys_by_name leaves
+			// out too) would run as the client. A user can rename itself onto
+			// a client's name and drop its keys, so that is refused here, with
+			// erchef's answer for a requestor it cannot find, after a
+			// stand-in verification whose result is ignored.
+			if len(candidates) == 0 || candidates[0].actor.IsClient {
+				s.verifyAny(prepared, []*rsa.PublicKey{s.standInKey()})
+				s.authFailed(w, r, parsed.UserID, "web UI request names no user that can sign")
 				return
 			}
+			webuiPubs, err := s.webuiKeys(candidates[0])
+			if err != nil {
+				serverError(w, err)
+				return
+			}
+			if len(webuiPubs) == 0 {
+				// No webui key is in force (the admin is no longer the
+				// superuser), so nothing verifies; the stand-in keeps the
+				// work the same as for any other name.
+				s.verifyAny(prepared, []*rsa.PublicKey{s.standInKey()})
+				s.authFailed(w, r, parsed.UserID, "no webui key is in force")
+				return
+			}
+			if !s.verifyAny(prepared, webuiPubs) {
+				s.authFailed(w, r, parsed.UserID, "web UI signature did not verify against the webui key")
+				return
+			}
+			actor := candidates[0].actor
+			actor.ViaWebUI = true
 			r = r.WithContext(api.WithActor(r.Context(), actor))
 			next.ServeHTTP(w, r)
 			return
@@ -102,30 +137,45 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		// one whose key verifies the signature, as in erchef's
 		// verify_request_signature: a user and a client may share a name, and
 		// the key, not the name, says which of them signed.
-		candidates, err := s.resolveAuth(r.URL.Path, parsed.UserID)
+		candidates, err := s.resolveAuth(r.URL.EscapedPath(), parsed.UserID)
 		if err != nil {
 			serverError(w, err)
 			return
 		}
+		// The body is read, and a signature checked, whether or not anyone
+		// answers to the name: see authFailed for why.
+		body, ok := readSignedBody(w, r)
+		if !ok {
+			return
+		}
+		// The signing string, body hash included, is built once for the
+		// request: an actor may hold any number of keys, and trying another
+		// costs only its RSA step, never another pass over the body.
+		prepared, err := auth.Prepare(r.Method, wirePath(r.URL), body, parsed, r.Header.Get("X-Ops-Server-API-Version"))
+		if err != nil {
+			unauthorized(w, err.Error())
+			return
+		}
 		if len(candidates) == 0 {
-			unauthorized(w, "Failed to authenticate as '"+parsed.UserID+"'. Ensure that your node_name and client key are correct.")
+			// A stand-in verification, so that an unknown name costs about
+			// what a known one with a bad signature does. Its result is
+			// ignored: nobody answers to the name, whatever key signed.
+			s.verifyAny(prepared, []*rsa.PublicKey{s.standInKey()})
+			s.authFailed(w, r, parsed.UserID, "no such actor, or it has no unexpired key")
 			return
 		}
 		var actor api.Actor
 		verified := false
 		for _, c := range candidates {
-			if verifiesWithAny(r, body, parsed, c.pubs) {
+			// Chef Infra Server tries each of the requestor's unexpired keys
+			// in turn; VerifyAny tries each distinct one.
+			if s.verifyAny(prepared, c.pubs) {
 				actor, verified = c.actor, true
 				break
 			}
 		}
 		if !verified {
-			unauthorized(w, "Invalid signature for user or client '"+parsed.UserID+"'")
-			return
-		}
-
-		if err := s.checkSkew(parsed.Timestamp); err != nil {
-			unauthorized(w, err.Error())
+			s.authFailed(w, r, parsed.UserID, "signature did not verify against any of the actor's keys")
 			return
 		}
 
@@ -134,6 +184,15 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		r = r.WithContext(api.WithActor(r.Context(), actor))
 		next.ServeHTTP(w, r)
 	})
+}
+
+// verifyAny reports whether the prepared request's signature verifies
+// against any of pubs.
+func (s *Server) verifyAny(prepared *auth.Prepared, pubs []*rsa.PublicKey) bool {
+	if s.onVerify != nil {
+		s.onVerify()
+	}
+	return prepared.VerifyAny(pubs)
 }
 
 // wirePath returns the request path exactly as the client sent it, percent
@@ -148,19 +207,6 @@ func wirePath(u *url.URL) string {
 		return u.RawPath
 	}
 	return u.EscapedPath()
-}
-
-// verifiesWithAny reports whether the request's signature verifies against any
-// of the actor's keys. Chef Infra Server tries each of the requestor's
-// unexpired keys in turn.
-func verifiesWithAny(r *http.Request, body []byte, parsed *auth.Parsed, pubs []*rsa.PublicKey) bool {
-	version := r.Header.Get("X-Ops-Server-API-Version")
-	for _, pub := range pubs {
-		if auth.Verify(r.Method, wirePath(r.URL), body, parsed, version, pub) == nil {
-			return true
-		}
-	}
-	return false
 }
 
 // authCandidate is an actor a request may be signed by, with its keys.
@@ -214,6 +260,42 @@ func (s *Server) resolveAuth(path, name string) ([]authCandidate, error) {
 	return out, nil
 }
 
+// webuiKeys returns the keys a web-UI request (X-Ops-Request-Source: web) may
+// be signed with. A configured WebUIKey is the only one. Without it, the webui
+// key is the bootstrap admin's: every key the admin user may sign with now
+// (its unexpired keys, as resolveAuth reads them), and none once the user no
+// longer carries the superuser flag. Reading them per request, rather than
+// fixing the bootstrap key at startup, is what makes a key the admin rotates
+// away, deletes or lets expire stop impersonating users, and lets a console
+// moved to the admin's new key keep working. A request made as the admin
+// itself reuses the keys already read for it.
+func (s *Server) webuiKeys(actor authCandidate) ([]*rsa.PublicKey, error) {
+	if s.webuiPub != nil {
+		return []*rsa.PublicKey{s.webuiPub}, nil
+	}
+	if !actor.actor.IsClient && actor.actor.Name == s.opts.AdminName {
+		if !actor.actor.IsGlobalAdmin {
+			return nil, nil
+		}
+		return actor.pubs, nil
+	}
+	pubs, admin, ok, err := s.parseActorRecord(s.store.Global(), "users", s.opts.AdminName)
+	if err != nil || !ok || !admin {
+		return nil, err
+	}
+	return pubs, nil
+}
+
+// standInKey is the key an unknown actor's signature is checked against, for
+// timing only (see authFailed): the configured webui key, else the admin's
+// bootstrap key.
+func (s *Server) standInKey() *rsa.PublicKey {
+	if s.webuiPub != nil {
+		return s.webuiPub
+	}
+	return s.adminPub
+}
+
 // parseWebUIKey accepts a PEM-encoded RSA public or private key and returns the
 // public key used to verify web-sourced (management-console) requests.
 func parseWebUIKey(pemBytes []byte) (*rsa.PublicKey, error) {
@@ -241,14 +323,17 @@ func (s *Server) parseActorRecord(org *store.Org, collection, name string) (pubs
 	if !found {
 		return nil, false, false, nil
 	}
-	var rec struct {
-		PublicKey string `json:"public_key"`
-		Admin     bool   `json:"admin"`
-	}
-	if err := json.Unmarshal(raw, &rec); err != nil {
+	// Read each member by its exact name, never by struct-tag decoding:
+	// encoding/json matches names case-insensitively, so a record holding
+	// "Admin" or "PUBLIC_KEY" (ordinary profile data an actor may write into
+	// its own record) would otherwise be read as the superuser flag or a key.
+	rec, err := chefjson.DecodeObject(raw)
+	if err != nil {
 		return nil, false, false, nil
 	}
-	pems, err := api.SigningKeys(org, collection, name, rec.PublicKey, s.opts.Now())
+	publicKey, _ := rec["public_key"].(string)
+	admin = rec["admin"] == true
+	pems, err := api.SigningKeys(org, collection, name, publicKey, s.opts.Now())
 	if err != nil {
 		return nil, false, false, err
 	}
@@ -260,7 +345,7 @@ func (s *Server) parseActorRecord(org *store.Org, collection, name string) (pubs
 	if len(pubs) == 0 {
 		return nil, false, false, nil
 	}
-	return pubs, rec.Admin, true, nil
+	return pubs, admin, true, nil
 }
 
 // checkSkew rejects timestamps outside the allowed clock-skew window.
@@ -280,6 +365,28 @@ type skewError struct{ msg string }
 
 func (e skewError) Error() string { return e.msg }
 
+// authFailed refuses a request whose signature could not be tied to an actor.
+//
+// Every such failure answers with one message, erchef's for a requestor it
+// cannot find, whether the name is unknown, names an actor whose keys have all
+// expired, names a client on a web-UI request, or names a real actor whose key
+// did not verify. erchef says "Invalid signature for user or client" in the
+// last case, which tells anyone who can reach the server, without any
+// credential, which user and client names exist. cinc-server-ng deliberately
+// differs from erchef here (differential/known.go). The message echoes only
+// the name the caller sent; the specific reason goes to the server's log.
+//
+// Timing: an unknown name still has its body read and one signature checked
+// (against the webui key, standing in), so it does about the work of a known
+// name with one key. The same holds on the web-UI path for a name no user
+// holds (or only a client does). What remains is small: the store reads differ, and a
+// known actor with several keys has each of them tried.
+func (s *Server) authFailed(w http.ResponseWriter, r *http.Request, name, reason string) {
+	s.opts.Logger.Info("authentication failed",
+		"actor", name, "method", r.Method, "path", r.URL.Path, "reason", reason)
+	unauthorized(w, "Failed to authenticate as '"+name+"'. Ensure that your node_name and client key are correct.")
+}
+
 func unauthorized(w http.ResponseWriter, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusUnauthorized)
@@ -295,25 +402,116 @@ func serverError(w http.ResponseWriter, err error) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": []string{err.Error()}})
 }
 
-// limitBody caps the request body size so a single oversized request cannot
-// exhaust server memory when a handler reads the whole body into memory. It
-// applies to every path, including the unauthenticated file store. Reading past
-// the cap makes the body read fail, which the handler reports as a request
-// error (a 4xx) rather than an out-of-memory crash.
-func limitBody(next http.Handler, max int64) http.Handler {
+// readSignedBody reads a signed request's body, which the outer limitBody
+// caps, and hands it on buffered. A body that runs past the cap (one sent
+// chunked, or longer than it declared) is refused as erchef refuses it.
+func readSignedBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	body, err := api.ReadBody(r.Body, r.ContentLength)
+	if err != nil {
+		if tooBig, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			api.WriteTooLarge(w, "JSON", tooBig.Limit)
+			return nil, false
+		}
+		unauthorized(w, "could not read request body")
+		return nil, false
+	}
+	r.Body = api.BufferBody(body)
+	return body, true
+}
+
+// bodyLimit is the most of r's body the server reads: the cookbook file
+// store's cap for a file upload, the API cap for everything else. Zero or less
+// means no cap. Whether r is a file upload is fileStoreRequest's answer, the
+// same one that exempts it from signing, so a request held to the file
+// store's cap is always one that must carry a file-store grant.
+func (s *Server) bodyLimit(r *http.Request) int64 {
+	if _, _, ok := fileStoreRequest(r); ok {
+		return s.opts.MaxFileStoreBytes
+	}
+	return s.opts.MaxBodyBytes
+}
+
+// limitBody caps every request body, on every path, at bodyLimit, so that no
+// layer (auth, or a handler on an auth-exempt path) can read more than that
+// into memory. Reading past the cap fails with *http.MaxBytesError. It also
+// puts the body on Options.BodyTimeout's clock, ahead of authentication: an
+// API body must arrive whole within it, a file-store upload must not stall
+// for longer than it.
+func (s *Server) limitBody(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Body != nil {
-			r.Body = http.MaxBytesReader(w, r.Body, max)
+		_, _, fileStore := fileStoreRequest(r)
+		withBodyDeadline(w, r, s.opts.BodyTimeout, fileStore)
+		if limit := s.bodyLimit(r); limit > 0 && r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
+// enforceBodySize refuses, with erchef's 413, a body that authMiddleware has
+// not already read: every body when authentication is off, and file-store
+// uploads, which carry a pre-signed URL instead of a signature. A body
+// declared over the cap is refused unread; any other API body is read here,
+// under the cap, so that one running past it is a 413 rather than whatever
+// its handler makes of a failed read. A file-store body is left to stream to
+// its handler, which reports an overrun itself. The system endpoints and
+// /_stats take no body, so one sent to them is never read.
+func (s *Server) enforceBodySize(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		limit := s.bodyLimit(r)
+		if limit <= 0 || r.Body == nil || r.Body == http.NoBody || api.IsBuffered(r.Body) ||
+			api.SystemPaths[r.URL.Path] || r.URL.Path == statsPath {
+			next.ServeHTTP(w, r)
+			return
+		}
+		_, _, fileStore := fileStoreRequest(r)
+		if r.ContentLength > limit {
+			what := "JSON"
+			if fileStore {
+				what = "File"
+			}
+			api.WriteTooLarge(w, what, limit)
+			return
+		}
+		if fileStore {
+			next.ServeHTTP(w, r)
+			return
+		}
+		body, err := api.ReadBody(r.Body, r.ContentLength)
+		if err != nil {
+			if tooBig, ok := errors.AsType[*http.MaxBytesError](err); ok {
+				api.WriteTooLarge(w, "JSON", tooBig.Limit)
+				return
+			}
+			writeBadRequest(w, "could not read request body")
+			return
+		}
+		r.Body = api.BufferBody(body)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// writeBadRequest reports a request the server could not take in as a JSON 400.
+func writeBadRequest(w http.ResponseWriter, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": []string{msg}})
+}
+
+// fileStoreRequest reports whether r is a cookbook file-store transfer, judged
+// from its escaped path as the router routes it. It is the one decision behind
+// both the exemption from signing and the body cap: a path that only decodes
+// to the file store's shape (file_store%2Fx) is neither exempt nor given the
+// file store's cap.
+func fileStoreRequest(r *http.Request) (org, checksum string, ok bool) {
+	return fileStorePath(r.URL.EscapedPath())
+}
+
 // fileStorePath reports whether path addresses the cookbook file store
-// (/organizations/{org}/file_store/{checksum}), returning the org and checksum
-// a pre-signed grant must cover.
+// (/organizations/{org}/file_store/{checksum}, escaped and split as the router
+// splits it), returning the org and checksum a pre-signed grant must cover.
 func fileStorePath(path string) (org, checksum string, ok bool) {
-	parts := strings.Split(strings.Trim(path, "/"), "/")
+	parts := api.PathSegments(path)
 	if len(parts) != 4 || parts[0] != "organizations" || parts[2] != "file_store" {
 		return "", "", false
 	}
@@ -329,14 +527,13 @@ func fileStoreOp(method string) string {
 	return auth.FileStoreGet
 }
 
-// orgFromPath extracts the organization name from an "/organizations/{org}/..."
-// request path, or "" if the path is not org-scoped.
+// orgFromPath extracts the organization name from an escaped
+// "/organizations/{org}/..." request path, split as the router splits it, or
+// "" if the path is not org-scoped.
 func orgFromPath(path string) string {
-	const prefix = "/organizations/"
-	if !strings.HasPrefix(path, prefix) {
+	parts := api.PathSegments(path)
+	if len(parts) < 2 || parts[0] != "organizations" {
 		return ""
 	}
-	rest := path[len(prefix):]
-	org, _, _ := strings.Cut(rest, "/")
-	return org
+	return parts[1]
 }

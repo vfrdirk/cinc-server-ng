@@ -49,19 +49,12 @@ type openWrite struct {
 var openWrites = []openWrite{
 	{http.MethodPost, "/authenticate_user",
 		"verifies a password and is restricted to the superuser (or the web UI) by the handler itself"},
-	{http.MethodPost, "/organizations/{org}/sandboxes",
-		"announces cookbook checksums; the cookbook write that follows is what carries the ACL check"},
-	{http.MethodPut, "/organizations/{org}/sandboxes/",
-		"commits a sandbox announced above; the cookbook write is what carries the ACL check"},
 	{http.MethodPut, "/organizations/{org}/file_store/",
 		"cookbook file transfer, authorized by the pre-signed URL rather than a signed request"},
 	{http.MethodPost, "/organizations/{org}/search/",
 		"partial search: a read that uses POST to carry the projection in a body"},
 	{http.MethodPut, "/users/{user}/association_requests/",
 		"an invitation response, which the handler restricts to the invited user"},
-	{http.MethodPost, "/organizations/{org}/environments/",
-		"cookbook-version solving: a read that uses POST to carry a run list in a body, " +
-			"returning only cookbook metadata the caller could read directly"},
 }
 
 // openWriteReason returns why a mutating route is deliberately unchecked, or ""
@@ -78,11 +71,12 @@ func openWriteReason(method, path string) string {
 	return ""
 }
 
-// matchesRoutePrefix compares a declared prefix against a concrete path,
-// treating "{org}" and "{user}" as single-segment wildcards.
+// matchesRoutePrefix compares a declared prefix against a concrete escaped
+// path, split as the router splits it (PathSegments), treating "{org}" and
+// "{user}" as single-segment wildcards.
 func matchesRoutePrefix(prefix, path string) bool {
 	pParts := strings.Split(strings.Trim(prefix, "/"), "/")
-	aParts := strings.Split(strings.Trim(path, "/"), "/")
+	aParts := PathSegments(path)
 	if len(aParts) < len(pParts) {
 		return false
 	}
@@ -109,7 +103,7 @@ func (a *API) refuseUnclassifiedWrite(r *http.Request) bool {
 	if !mutatingMethod(r.Method) {
 		return false
 	}
-	if openWriteReason(r.Method, r.URL.Path) != "" {
+	if openWriteReason(r.Method, r.URL.EscapedPath()) != "" {
 		return false
 	}
 	return a.routeMatched(r)

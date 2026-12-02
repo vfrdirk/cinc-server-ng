@@ -17,7 +17,11 @@ import (
 // So a member may list and create users, and read, update and delete any user
 // and its keys (oc_chef_wm_keys asks for read or update on the user), but may
 // not read or edit a user's ACL, and holds nothing on a superuser, whose ACL
-// predates the group. Organizations are untouched.
+// predates the group. Organizations are untouched there.
+//
+// cinc-server-ng goes one step further than erchef: a member may also create
+// an organization (POST /organizations), and becomes a member and admin of the
+// org it creates. Existing organizations stay out of its reach.
 //
 // Here the user routes are gated by classifyUsers rather than by per-user
 // ACLs, so the grant is applied there (authzCheck.serverAdmins) instead of
@@ -111,8 +115,8 @@ func (a *API) addServerAdmin(w http.ResponseWriter, r *http.Request) {
 	global := a.store.Global()
 	// Held against a concurrent delete of the user, so a membership is never
 	// written for a user that is already gone (see scopedDelete).
-	a.membership.Lock()
-	defer a.membership.Unlock()
+	unlock := a.membership.Lock("")
+	defer unlock()
 	if _, ok, err := global.Get("users", name); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -175,6 +179,7 @@ func dropServerAdmin(global *store.Org, name string) error {
 // update. Creating users is no longer the superuser's alone: server-admins may,
 // and a member must not be able to create a superuser.
 func dropRequestedPrivilege(r *http.Request, obj map[string]any) {
+	dropCaseVariants(obj, adminField)
 	if actor, ok := actorFromContext(r.Context()); ok && !actor.IsGlobalAdmin {
 		delete(obj, adminField)
 	}

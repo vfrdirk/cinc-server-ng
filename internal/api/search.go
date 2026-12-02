@@ -265,6 +265,20 @@ func (a *API) listSearchIndexes(w http.ResponseWriter, r *http.Request) {
 		"client":      base + "client",
 		"environment": base + "environment",
 	}
+	// The data bag indexes are the names GET /data lists, which needs read on
+	// the data container, so an actor without that read is not shown them
+	// here either. erchef lists them to anyone in the org; this is a
+	// deliberate difference that only matters once an admin narrows the
+	// container's ACL (by default clients and users hold that read).
+	listBags, err := a.mayListDataBags(org, r)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !listBags {
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
 	keys, err := org.Keys(dataBagsColl)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -274,6 +288,21 @@ func (a *API) listSearchIndexes(w http.ResponseWriter, r *http.Request) {
 		out[bag] = base + bag
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// mayListDataBags reports whether the request's actor holds read on the org's
+// data container, as GET /data requires. It is always true when enforcement
+// is off, for an unauthenticated (auth disabled) request, and for the
+// superuser.
+func (a *API) mayListDataBags(org *store.Org, r *http.Request) (bool, error) {
+	if !a.enforceACL {
+		return true, nil
+	}
+	actor, ok := actorFromContext(r.Context())
+	if !ok || actor.IsGlobalAdmin {
+		return true, nil
+	}
+	return a.actorAllowed(org, actor, "containers", "data", "read")
 }
 
 // searchIndex describes where an index's documents live, how to address one,
@@ -369,14 +398,23 @@ func (a *API) searchReadFilter(r *http.Request, org *store.Org, idx searchIndex)
 	}); err != nil {
 		return nil, err
 	}
-	// An object with no stored ACL falls back to the same permissive default
-	// loadACL applies on the direct read route.
-	byDefault := aceAllows(defaultACL()["read"], actor, member)
+	// An object with no stored ACL falls back to what loadACL reports on the
+	// direct read route (fallbackACL): its container's ACL as stored now, the
+	// same for every row, plus, for a client, the client itself.
+	fallback, err := creationACL(org, idx.aclType)
+	if err != nil {
+		return nil, err
+	}
+	byDefault := aceAllows(fallback["read"], actor, member)
+	self := ""
+	if idx.aclType == "clients" && actor.IsClient {
+		self = actor.Name
+	}
 	return func(id string) bool {
 		if allowed, ok := stored[id]; ok {
 			return allowed
 		}
-		return byDefault
+		return byDefault || (self != "" && id == self)
 	}, nil
 }
 
@@ -412,6 +450,10 @@ func (a *API) runSearch(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		if err := json.NewDecoder(r.Body).Decode(&partial); err != nil && !errors.Is(err, io.EOF) {
 			writeError(w, http.StatusBadRequest, "invalid partial search body")
+			return
+		}
+		if msg := checkPartialSearchBody(partial); msg != "" {
+			writeError(w, http.StatusRequestEntityTooLarge, msg)
 			return
 		}
 	}
@@ -452,38 +494,22 @@ func (a *API) runSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	window := matches[lo:hi]
 
-	out := make([]any, 0, len(window))
-	for _, m := range window {
-		if partial != nil {
-			// Re-fetch the merged view for this row only (a flatten-cache hit, since
-			// collectMatches flattened every match); the full result set is not merged.
-			merged, _, _ := a.searchDoc(idx.collection, m.id, m.raw, idx.mergeAttrs)
-			data := map[string]any{}
-			for key, path := range partial {
-				if len(path) == 0 {
-					data[key] = nil // empty projection: no value for this key
-					continue
-				}
-				data[key] = traversePath(merged, path)
+	if partial == nil {
+		rows := make([]json.RawMessage, len(window))
+		for i, m := range window {
+			if idx.aclObject != "" {
+				// A data bag item comes back through search in Chef's wrapped
+				// form, unlike the flat document a direct read returns.
+				rows[i] = wrapStoredDataBagItem(idx.aclObject, m.id, m.raw)
+			} else {
+				rows[i] = m.raw
 			}
-			out = append(out, map[string]any{
-				"url":  idx.urlFor(r, org.Name(), m.id),
-				"data": data,
-			})
-		} else if idx.aclObject != "" {
-			// A data bag item comes back through search in Chef's wrapped
-			// form, unlike the flat document a direct read returns.
-			out = append(out, json.RawMessage(wrapStoredDataBagItem(idx.aclObject, m.id, m.raw)))
-		} else {
-			out = append(out, m.raw)
 		}
+		writeSearchRows(w, total, start, rows)
+		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"total": total,
-		"start": start,
-		"rows":  out,
-	})
+	a.writePartialSearch(w, r, org, idx, partial, total, start, window)
 }
 
 // nodeSearchDoc produces the searchable view of a node: its attribute
@@ -567,8 +593,8 @@ func (a *API) findMatches(org *store.Org, idx searchIndex, query search.Query) (
 	if err != nil {
 		return nil, err
 	}
-	ci.mu.RLock()
 	ids, planned := search.Plan(query, postingsView{ci})
+	ci.mu.RLock()
 	indexed := ci.size()
 	ci.mu.RUnlock()
 	if !planned {

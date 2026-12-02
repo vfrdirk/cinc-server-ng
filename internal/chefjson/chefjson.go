@@ -37,8 +37,18 @@ import (
 
 // Normalize reads exactly one JSON value from r and returns it encoded as
 // erchef stores it. An error means erchef would answer 400 "invalid JSON".
+//
+// When r is a *bytes.Buffer (a body already read, as the signature check
+// leaves it) the value is parsed in place and the output sized from it, rather
+// than copied into the decoder's buffer and both grown by doubling: for a node
+// of tens of kilobytes that is most of what saving it allocates.
 func Normalize(r io.Reader) ([]byte, error) {
 	dec := jsontext.NewDecoder(r, jsontext.AllowDuplicateNames(true))
+	var out, scratch []byte
+	if bb, ok := r.(*bytes.Buffer); ok {
+		// Normalizing drops whitespace and rarely lengthens anything else.
+		out = make([]byte, 0, bb.Len())
+	}
 	// One frame per open container: whether it is an object, and how many
 	// tokens it has held so far (an object's keys are its even-numbered ones).
 	type frame struct {
@@ -46,7 +56,6 @@ func Normalize(r io.Reader) ([]byte, error) {
 		n      int
 	}
 	stack := make([]frame, 0, 16)
-	var out, scratch []byte
 	for {
 		kind := dec.PeekKind()
 		if kind == '}' || kind == ']' {
@@ -126,7 +135,7 @@ func Normalize(r io.Reader) ([]byte, error) {
 // a string. Like erchef, it reads the first member with that name, so a later
 // duplicate never changes the answer.
 func String(doc []byte, name string) (string, bool) {
-	dec := jsontext.NewDecoder(bytes.NewReader(doc), jsontext.AllowDuplicateNames(true))
+	dec := jsontext.NewDecoder(bytes.NewBuffer(doc), jsontext.AllowDuplicateNames(true))
 	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != '{' {
 		return "", false
 	}
@@ -202,7 +211,7 @@ func firstMembers(v any) any {
 // literals so no precision is lost. Use Parse to edit a document instead,
 // which keeps member order and repeats.
 func DecodeObject(doc []byte) (map[string]any, error) {
-	dec := jsontext.NewDecoder(bytes.NewReader(doc), jsontext.AllowDuplicateNames(true))
+	dec := jsontext.NewDecoder(bytes.NewBuffer(doc), jsontext.AllowDuplicateNames(true))
 	v, err := decodeOne(dec, false)
 	if err != nil {
 		return nil, err
@@ -252,7 +261,7 @@ func (o *Object) Set(name string, v any) {
 // []any, numbers json.Number, and strings, booleans and null their Go values.
 // Marshal writes the tree back out.
 func Parse(doc []byte) (any, error) {
-	dec := jsontext.NewDecoder(bytes.NewReader(doc), jsontext.AllowDuplicateNames(true))
+	dec := jsontext.NewDecoder(bytes.NewBuffer(doc), jsontext.AllowDuplicateNames(true))
 	return decodeOne(dec, true)
 }
 

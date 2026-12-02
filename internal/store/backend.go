@@ -1,15 +1,21 @@
 package store
 
+import "context"
+
 // Backend is the pluggable persistence layer beneath Store/Org. It stores opaque
 // canonical-JSON object bodies keyed by (org, collection, key) and opaque blob
 // content keyed by (org, checksum). The empty org string ("") addresses the
 // server-global space (the users/organizations collections), mirroring
 // Store.Global().
 //
-// Object reads and writes operate on any (org, coll, key) regardless of whether
-// CreateOrg was called for that org; CreateOrg/DeleteOrg/ListOrgs/HasOrg track the
-// set of *named* organizations (the global space is never listed). DeleteOrg drops
-// every object and blob belonging to the org. Create and CreateOrg return
+// CreateOrg/DeleteOrg/ListOrgs/HasOrg track the set of *named* organizations
+// (the global space is never listed). Writes that store something (Put, Create,
+// PutBlob) are accepted only into the global space or a named organization, and
+// otherwise fail with ErrOrgNotFound, checked atomically with the write: a
+// request that found an org before it was deleted cannot leave rows under the
+// name afterwards. Reads and deletes take any org. DeleteOrg drops every object
+// and blob belonging to the org, and CreateOrg starts the org empty, discarding
+// anything held under the name in the same step. Create and CreateOrg return
 // ErrConflict when the target key or org already exists.
 //
 // A Backend must be safe for concurrent use by multiple goroutines.
@@ -50,4 +56,25 @@ type Backend interface {
 	Tx(fn func(tx Backend) error) error
 
 	Close() error
+}
+
+// Pinger is implemented by a Backend that has something to check: a database
+// handle that can be closed or lose its file. A Backend without it (the memory
+// backend) is always reachable.
+type Pinger interface {
+	// Ping reports whether the backend can serve reads, cheaply enough for a
+	// load balancer to call it on every health check.
+	Ping(ctx context.Context) error
+}
+
+// BlobViewer is implemented by a Backend that can serve a blob for a reader
+// without handing each reader a copy of its own. A file-store download can be
+// as large as the largest cookbook file and is held until a possibly slow
+// client has read it, so concurrent downloads of one file must share it.
+type BlobViewer interface {
+	// ViewBlob returns the blob stored under checksum, read-only, and a release
+	// func the caller must call once it is done with the bytes (also when ok is
+	// false). The bytes stay valid after a later write replaces or deletes the
+	// blob; that write is seen by the next ViewBlob.
+	ViewBlob(org, checksum string) (data []byte, release func(), ok bool, err error)
 }

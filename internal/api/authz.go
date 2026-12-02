@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 
 	"github.com/cinc-project/cinc-server-ng/internal/chefjson"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
@@ -94,14 +95,17 @@ func (a *API) getGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
-		writeError(w, http.StatusNotFound, "Cannot find groups "+name)
+		writeError(w, http.StatusNotFound, notFoundMessage("groups", name))
 		return
 	}
 	writeRaw(w, http.StatusOK, doc)
 }
 
 // createGroup creates a group from the Chef create body, which names the group
-// in "groupname" (or "name"/"id") and may seed members.
+// in "groupname" (or "name"/"id"). A new group has no members: erchef's
+// oc_chef_group:create_record keeps only the name, and members are added with
+// a PUT. Kept, a name that does not exist yet would make whatever is later
+// created under it a member from the start.
 func (a *API) createGroup(w http.ResponseWriter, r *http.Request) {
 	org := a.org(w, r)
 	if org == nil {
@@ -121,18 +125,31 @@ func (a *API) createGroup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Invalid group name.")
 		return
 	}
-	users, clients, groups := groupMembers(obj)
-	a.membership.Lock()
-	defer a.membership.Unlock()
+	unlock := a.membership.Lock(org.Name())
+	defer unlock()
+	// Rows left by an earlier group of this name go, but only once the name
+	// is known to be free: a conflicting create must not strip an existing
+	// group of the members its rows hold.
+	if _, ok, err := org.Get("groups", name); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	} else if ok {
+		writeError(w, http.StatusConflict, "Object already exists")
+		return
+	}
 	if err := clearMembers(org, name); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	err := org.Create("groups", name, groupJSON(name, "", users, clients, groups))
+	err := org.Create("groups", name, groupJSON(name, "", nil, nil, nil))
 	if errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "Object already exists")
 		return
 	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := a.grantCreator(r, org, "groups", name); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -159,7 +176,7 @@ func (a *API) putGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
-	if !exists(w, r, org, "groups", name, "Cannot find groups "+name) {
+	if !exists(w, r, org, "groups", name, notFoundMessage("groups", name)) {
 		return
 	}
 	raw, err := chefjson.Normalize(r.Body)
@@ -172,12 +189,47 @@ func (a *API) putGroup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	// erchef checks "id", or else "groupname", against the name rule as on
+	// create (oc_chef_wm_named_group:auth_info), then renames the group to
+	// "groupname" (oc_chef_group:update_from_ejson). With both present, the
+	// name it renames to goes unchecked; here each one present is checked,
+	// so the destination always is. erchef refuses no disagreement between
+	// the two ("id" names nothing on update), and neither does this.
+	for _, field := range []string{"id", "groupname"} {
+		v, ok := obj[field]
+		if !ok || (field == "groupname" && v == nil) {
+			continue
+		}
+		if s, isString := v.(string); !isString || !groupNameRE.MatchString(s) {
+			writeError(w, http.StatusBadRequest, "Invalid group name.")
+			return
+		}
+	}
+	newName := name
+	if v, ok := obj["groupname"].(string); ok {
+		newName = v
+	}
+	// Deliberately unlike erchef, which refers to the org's default groups by
+	// authz id: here association, client registration, the org membership
+	// gate and the org's ACL policy find them by name, so a renamed default
+	// group would be replaced by a fresh, empty one of the old name while
+	// the renamed one kept its grants.
+	if newName != name && slices.Contains(defaultGroups, name) {
+		writeError(w, http.StatusBadRequest, "Cannot rename the default group '"+name+"'")
+		return
+	}
 	// Read-modify-write: a revocation landing between the read and the write
 	// would be undone (see groupmembers.go). The group is checked again under
-	// the lock, so a concurrent delete is not undone either.
-	a.membership.Lock()
-	defer a.membership.Unlock()
-	if !exists(w, r, org, "groups", name, "Cannot find groups "+name) {
+	// the lock, so a concurrent delete is not undone either. That check reads
+	// the store: the bytes authorize read (see preread.go) predate the lock,
+	// so they miss a delete that ran while this request waited on it.
+	unlock := a.membership.Lock(org.Name())
+	defer unlock()
+	if _, ok, err := org.View("groups", name); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	} else if !ok {
+		writeError(w, http.StatusNotFound, notFoundMessage("groups", name))
 		return
 	}
 	users, clients, groups, err := groupMembership(org, name)
@@ -203,6 +255,25 @@ func (a *API) putGroup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if newName != name {
+		if _, taken, err := groupDocWithMembers(org, newName); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		} else if taken {
+			writeGroupConflict(w)
+			return
+		}
+		err := a.renameGroup(r, org, name, newName, groupJSON(newName, "", users, clients, groups))
+		if errors.Is(err, store.ErrConflict) {
+			writeGroupConflict(w)
+			return
+		} else if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeRaw(w, renamedLocation(w, objectURL(r, r.PathValue("org"), "groups", newName)), raw)
+		return
+	}
 	// The document now records the whole membership, so the rows it absorbed,
 	// and those of a replaced kind, go.
 	if err := clearMembers(org, name); err != nil {
@@ -214,6 +285,13 @@ func (a *API) putGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeRaw(w, http.StatusOK, raw)
+}
+
+// writeGroupConflict is erchef's 409 for a group update that renames onto a
+// taken name: oc_chef_wm_named_group:conflict_message, whose error is a string
+// rather than the usual list.
+func writeGroupConflict(w http.ResponseWriter) {
+	writeStringError(w, http.StatusConflict, "Group already exists")
 }
 
 // groupUpdateMembers returns the member kinds a group update replaces, each
@@ -250,13 +328,13 @@ func (a *API) deleteGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
-	a.membership.Lock()
-	defer a.membership.Unlock()
+	unlock := a.membership.Lock(org.Name())
+	defer unlock()
 	if _, ok, err := org.Get("groups", name); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	} else if !ok {
-		writeError(w, http.StatusNotFound, "Cannot find groups "+name)
+		writeError(w, http.StatusNotFound, notFoundMessage("groups", name))
 		return
 	}
 	// References go before the group itself, so a failure part-way leaves a
@@ -279,7 +357,7 @@ func (a *API) deleteGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
-		writeError(w, http.StatusNotFound, "Cannot find groups "+name)
+		writeError(w, http.StatusNotFound, notFoundMessage("groups", name))
 		return
 	}
 	writeRaw(w, http.StatusOK, raw)
@@ -330,12 +408,19 @@ func removeFromACLs(org *store.Org, kind, name string) error {
 // find. A group here stores names, so keeping an unresolved one would make
 // whatever is later created under that name a member from the start.
 func (a *API) knownGroupMembers(org *store.Org, users, clients, groups []string) (u, c, g []string, err error) {
+	// A repeated name is looked up once: the caller holds the membership
+	// lock, and the body sets how many names there are.
 	keep := func(space *store.Org, coll string, names []string) ([]string, error) {
 		out := make([]string, 0, len(names))
+		known := make(map[string]bool, len(names))
 		for _, n := range names {
-			_, ok, err := space.Get(coll, n)
-			if err != nil {
-				return nil, err
+			ok, seen := known[n]
+			if !seen {
+				var err error
+				if _, ok, err = space.Get(coll, n); err != nil {
+					return nil, err
+				}
+				known[n] = ok
 			}
 			if ok {
 				out = append(out, n)
@@ -431,6 +516,15 @@ func jsonStrings(v any) []string {
 	return out
 }
 
+// containerNameRE is oc_chef_container's name rule (chef_regex's NAME_REGEX,
+// copied there): unlike most object names, no ':'.
+var containerNameRE = regexp.MustCompile(`^[.A-Za-z0-9_-]+$`)
+
+// createContainer is oc_chef_wm_containers' POST. As in
+// oc_chef_container:parse_binary_json, "id" names the container when present
+// and "containername" otherwise, the name must match containerNameRE, and the
+// stored document is {containername, containerpath} whatever else the body
+// carried. An existing container is a 409, not an overwrite.
 func (a *API) createContainer(w http.ResponseWriter, r *http.Request) {
 	org := a.org(w, r)
 	if org == nil {
@@ -441,15 +535,28 @@ func (a *API) createContainer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	name, _ := obj["containername"].(string)
-	if name == "" {
-		name, _ = obj["id"].(string)
+	name, ok := obj["id"].(string)
+	if !ok {
+		name, ok = obj["containername"].(string)
 	}
-	if name == "" {
+	if !ok {
 		writeError(w, http.StatusBadRequest, "Field 'containername' missing")
 		return
 	}
-	if err := org.Put("containers", name, mustEncode(obj)); err != nil {
+	if !containerNameRE.MatchString(name) {
+		writeError(w, http.StatusBadRequest, "Invalid name '"+name+
+			"' using regex: 'Malformed container name. Must only contain A-Z, a-z, 0-9, _, -, or .'.")
+		return
+	}
+	doc := fmt.Appendf(nil, `{"containername":%q,"containerpath":%q}`, name, name)
+	if err := org.Create("containers", name, doc); errors.Is(err, store.ErrConflict) {
+		writeError(w, http.StatusConflict, "Container already exists")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := a.grantContainerCreator(r, org, name); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

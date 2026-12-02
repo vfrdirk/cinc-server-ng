@@ -1,9 +1,11 @@
 package api
 
 import (
-	"net/http"
+	"reflect"
 	"slices"
 	"testing"
+
+	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
 
 // These cases cover routes that previously fell through classifyRequest to
@@ -35,7 +37,7 @@ func TestClassifyActorKeyRoutes(t *testing.T) {
 			t.Errorf("%s %s: allow-through, want %+v", c.method, c.path, c.want)
 			continue
 		}
-		if *got != c.want {
+		if !reflect.DeepEqual(*got, c.want) {
 			t.Errorf("%s %s:\n got %+v\nwant %+v", c.method, c.path, *got, c.want)
 		}
 	}
@@ -48,12 +50,18 @@ func TestClassifyPolicyfileWriteRoutes(t *testing.T) {
 	}{
 		// Policy revisions are governed by the policy object.
 		{"GET", "/organizations/acme/policies/base/revisions/abc123", authzCheck{aclType: "policies", aclName: "base", perm: "read"}},
-		{"POST", "/organizations/acme/policies/base/revisions", authzCheck{aclType: "policies", aclName: "base", perm: "update"}},
+		// The first revision creates the policy.
+		{"POST", "/organizations/acme/policies/base/revisions", authzCheck{aclType: "policies", aclName: "base", perm: "update", createIn: "policies"}},
 		{"DELETE", "/organizations/acme/policies/base/revisions/abc123", authzCheck{aclType: "policies", aclName: "base", perm: "delete"}},
-		// Deploying a policy to a group is an update of that group.
-		{"GET", "/organizations/acme/policy_groups/prod/policies/base", authzCheck{aclType: "policy_groups", aclName: "prod", perm: "read"}},
-		{"PUT", "/organizations/acme/policy_groups/prod/policies/base", authzCheck{aclType: "policy_groups", aclName: "prod", perm: "update"}},
-		{"DELETE", "/organizations/acme/policy_groups/prod/policies/base", authzCheck{aclType: "policy_groups", aclName: "prod", perm: "update"}},
+		// A policy in a group is checked on the group and on the policy:
+		// deploying is an update of both (or creates either), reading needs
+		// read on both, removing needs delete on both.
+		{"GET", "/organizations/acme/policy_groups/prod/policies/base", authzCheck{aclType: "policy_groups", aclName: "prod", perm: "read",
+			also: &authzCheck{aclType: "policies", aclName: "base", perm: "read"}}},
+		{"PUT", "/organizations/acme/policy_groups/prod/policies/base", authzCheck{aclType: "policy_groups", aclName: "prod", perm: "update", createIn: "policy_groups",
+			also: &authzCheck{aclType: "policies", aclName: "base", perm: "update", createIn: "policies"}}},
+		{"DELETE", "/organizations/acme/policy_groups/prod/policies/base", authzCheck{aclType: "policy_groups", aclName: "prod", perm: "delete",
+			also: &authzCheck{aclType: "policies", aclName: "base", perm: "delete"}}},
 	}
 	for _, c := range cases {
 		got, ok := classifyRequest(c.method, c.path)
@@ -61,7 +69,7 @@ func TestClassifyPolicyfileWriteRoutes(t *testing.T) {
 			t.Errorf("%s %s: allow-through, want %+v", c.method, c.path, c.want)
 			continue
 		}
-		if *got != c.want {
+		if !reflect.DeepEqual(*got, c.want) {
 			t.Errorf("%s %s:\n got %+v\nwant %+v", c.method, c.path, *got, c.want)
 		}
 	}
@@ -92,7 +100,7 @@ func TestClassifyOrgMembershipRoutes(t *testing.T) {
 			t.Errorf("%s %s: allow-through, want %+v", c.method, c.path, c.want)
 			continue
 		}
-		if *got != c.want {
+		if !reflect.DeepEqual(*got, c.want) {
 			t.Errorf("%s %s:\n got %+v\nwant %+v", c.method, c.path, *got, c.want)
 		}
 	}
@@ -105,6 +113,10 @@ func TestClassifyOrgMembershipRoutes(t *testing.T) {
 // erchef's org policy lets it (the org, the groups container and a group
 // created in it, not the default groups).
 func TestFallbackACLReservesOrgAuthorityToAdmins(t *testing.T) {
+	org, err := store.New().CreateOrg("acme")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, c := range []struct {
 		typ, name  string
 		usersRead  bool
@@ -118,7 +130,10 @@ func TestFallbackACLReservesOrgAuthorityToAdmins(t *testing.T) {
 		{"groups", "ops", true, true},
 		{"containers", "groups", true, true},
 	} {
-		acl := fallbackACL(c.typ, c.name)
+		acl, err := fallbackACL(org, c.typ, c.name)
+		if err != nil {
+			t.Fatal(err)
+		}
 		for _, p := range []string{"create", "update", "delete", "grant"} {
 			got := anyStrings(acl[p].(map[string]any)["groups"])
 			if slices.Contains(got, "users") || slices.Contains(got, "clients") {
@@ -136,10 +151,18 @@ func TestFallbackACLReservesOrgAuthorityToAdmins(t *testing.T) {
 			t.Errorf("%s/%s read groups = %v, want no clients read", c.typ, c.name, read)
 		}
 	}
-	// Any other object keeps the permissive default.
-	for _, c := range [][2]string{{"nodes", "web01"}, {"containers", "nodes"}} {
-		if got := anyStrings(fallbackACL(c[0], c[1])["update"].(map[string]any)["groups"]); !slices.Contains(got, "users") {
-			t.Errorf("%s/%s update groups = %v, want the default", c[0], c[1], got)
+	// An object in a container reports its container's ACL: the nodes
+	// container gives the users group update, the clients container doesn't.
+	for _, c := range []struct {
+		typ, name   string
+		usersUpdate bool
+	}{{"nodes", "web01", true}, {"containers", "nodes", true}, {"clients", "web01", false}} {
+		acl, err := fallbackACL(org, c.typ, c.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := anyStrings(acl["update"].(map[string]any)["groups"]); slices.Contains(got, "users") != c.usersUpdate {
+			t.Errorf("%s/%s update groups = %v, users update want %v", c.typ, c.name, got, c.usersUpdate)
 		}
 	}
 }
@@ -157,7 +180,10 @@ func TestClassifyOrganizationLifecycleRoutes(t *testing.T) {
 		{"GET", "/organizations/acme", authzCheck{aclType: "organizations", aclName: "acme", perm: "read"}},
 		{"PUT", "/organizations/acme", authzCheck{superuserOnly: true, perm: "update"}},
 		{"DELETE", "/organizations/acme", authzCheck{superuserOnly: true, perm: "delete"}},
-		{"POST", "/organizations", authzCheck{superuserOnly: true, perm: "create"}},
+		{"POST", "/organizations", authzCheck{superuserOnly: true, perm: "create", serverAdmins: true}},
+		// Listing every org names every tenant: the superuser and server-admins
+		// only, as erchef holds it to read on the global organizations container.
+		{"GET", "/organizations", authzCheck{superuserOnly: true, perm: "read", serverAdmins: true}},
 	}
 	for _, c := range cases {
 		got, ok := classifyRequest(c.method, c.path)
@@ -165,16 +191,8 @@ func TestClassifyOrganizationLifecycleRoutes(t *testing.T) {
 			t.Errorf("%s %s: allow-through, want %+v", c.method, c.path, c.want)
 			continue
 		}
-		if *got != c.want {
+		if !reflect.DeepEqual(*got, c.want) {
 			t.Errorf("%s %s:\n got %+v\nwant %+v", c.method, c.path, *got, c.want)
 		}
-	}
-}
-
-// Listing organizations stays open: knife reads it during setup and it exposes
-// only names the caller can already discover via /users/{user}/organizations.
-func TestClassifyOrganizationListStaysOpen(t *testing.T) {
-	if got, ok := classifyRequest(http.MethodGet, "/organizations"); ok {
-		t.Errorf("GET /organizations: classified %+v, want allow-through", got)
 	}
 }

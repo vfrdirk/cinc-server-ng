@@ -1,7 +1,6 @@
 package store
 
 import (
-	"maps"
 	"sort"
 	"sync"
 )
@@ -44,20 +43,36 @@ func (m *memoryBackend) Get(org, coll, key string) ([]byte, bool, error) {
 	return clone(v), true, nil
 }
 
+// view lends the stored value for Org.View. set always stores a fresh copy and
+// nothing writes a stored value in place, so the slice stays as it is for as
+// long as the caller holds it.
+func (m *memoryBackend) view(org, coll, key string) ([]byte, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	v, ok := m.data[org][coll][key]
+	return v, ok, nil
+}
+
 // set stores a defensive copy of val and stamps its metadata: an existing key
 // keeps its creation time. Caller holds the write lock.
 func (m *memoryBackend) set(org, coll, key string, val []byte, st Stamp) {
+	md := Meta{CreatedAt: st.At, UpdatedAt: st.At, UpdatedBy: st.By}
+	if _, existed := m.data[org][coll][key]; existed {
+		md.CreatedAt = m.meta[org][coll][key].CreatedAt
+	}
+	m.store(org, coll, key, clone(val), md)
+}
+
+// store keeps val, which the caller hands over, as org/coll/key with metadata
+// md. Caller holds the write lock.
+func (m *memoryBackend) store(org, coll, key string, val []byte, md Meta) {
 	if m.data[org] == nil {
 		m.data[org] = map[string]map[string][]byte{}
 	}
 	if m.data[org][coll] == nil {
 		m.data[org][coll] = map[string][]byte{}
 	}
-	md := Meta{CreatedAt: st.At, UpdatedAt: st.At, UpdatedBy: st.By}
-	if _, existed := m.data[org][coll][key]; existed {
-		md.CreatedAt = m.meta[org][coll][key].CreatedAt
-	}
-	m.data[org][coll][key] = clone(val)
+	m.data[org][coll][key] = val
 	m.putMeta(org, coll, key, md)
 }
 
@@ -72,9 +87,18 @@ func (m *memoryBackend) putMeta(org, coll, key string, md Meta) {
 	m.meta[org][coll][key] = md
 }
 
+// exists reports whether writes into org are accepted: it is the global space
+// or a named org. Caller holds the lock.
+func (m *memoryBackend) exists(org string) bool {
+	return org == "" || m.orgs[org]
+}
+
 func (m *memoryBackend) Put(org, coll, key string, val []byte, st Stamp) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.exists(org) {
+		return ErrOrgNotFound
+	}
 	m.set(org, coll, key, val, st)
 	return nil
 }
@@ -82,6 +106,9 @@ func (m *memoryBackend) Put(org, coll, key string, val []byte, st Stamp) error {
 func (m *memoryBackend) Create(org, coll, key string, val []byte, st Stamp) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.exists(org) {
+		return ErrOrgNotFound
+	}
 	if _, ok := m.data[org][coll][key]; ok {
 		return ErrConflict
 	}
@@ -158,6 +185,9 @@ func (m *memoryBackend) Collections(org string) ([]string, error) {
 func (m *memoryBackend) PutBlob(org, checksum string, data []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.exists(org) {
+		return ErrOrgNotFound
+	}
 	if m.blobs[org] == nil {
 		m.blobs[org] = map[string][]byte{}
 	}
@@ -173,6 +203,17 @@ func (m *memoryBackend) Blob(org, checksum string) ([]byte, bool, error) {
 		return nil, false, nil
 	}
 	return clone(v), true, nil
+}
+
+// ViewBlob implements BlobViewer by lending the stored blob. PutBlob always
+// stores a fresh copy and nothing writes a stored blob in place, so the slice
+// stays as it is for as long as the caller holds it, and the lock is held only
+// for the map lookup, not for a copy of a file that may be hundreds of MiB.
+func (m *memoryBackend) ViewBlob(org, checksum string) ([]byte, func(), bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	v, ok := m.blobs[org][checksum]
+	return v, func() {}, ok, nil
 }
 
 func (m *memoryBackend) HasBlob(org, checksum string) (bool, error) {
@@ -195,6 +236,7 @@ func (m *memoryBackend) CreateOrg(name string) error {
 	if m.orgs[name] {
 		return ErrConflict
 	}
+	m.drop(name)
 	m.orgs[name] = true
 	return nil
 }
@@ -206,10 +248,18 @@ func (m *memoryBackend) DeleteOrg(name string) (bool, error) {
 		return false, nil
 	}
 	delete(m.orgs, name)
+	m.drop(name)
+	return true, nil
+}
+
+// drop discards every object, metadata row and blob held under name. A new
+// org starts with it too: nothing can be written under a name that is not an
+// org, but a new org must not inherit whatever might be there regardless.
+// Caller holds the write lock.
+func (m *memoryBackend) drop(name string) {
 	delete(m.data, name)
 	delete(m.meta, name)
 	delete(m.blobs, name)
-	return true, nil
 }
 
 func (m *memoryBackend) ListOrgs() ([]string, error) {
@@ -229,47 +279,15 @@ func (m *memoryBackend) HasOrg(name string) (bool, error) {
 	return m.orgs[name], nil
 }
 
-// Tx runs fn against this backend, taking a snapshot first and restoring it if fn
-// returns an error, so the transaction's writes are discarded on rollback and kept
-// on commit. The snapshot shares the immutable value slices (set always writes a
-// fresh slice), so it is cheap. Rollback is not isolated against other goroutines
-// writing concurrently during the transaction — fine for the bootstrap use it
-// serves (org create/delete); the SQLite backend provides true isolation.
+// Tx runs fn against a transaction over this backend (see memTx): fn's writes
+// land together if it returns nil, and are discarded if it returns an error,
+// leaving everything other writers did meanwhile in place.
 func (m *memoryBackend) Tx(fn func(tx Backend) error) error {
-	m.mu.Lock()
-	snapData := cloneOrgData(m.data)
-	snapMeta := cloneOrgData(m.meta)
-	snapBlobs := cloneBlobData(m.blobs)
-	snapOrgs := maps.Clone(m.orgs)
-	m.mu.Unlock()
-
-	if err := fn(m); err != nil {
-		m.mu.Lock()
-		m.data, m.meta, m.blobs, m.orgs = snapData, snapMeta, snapBlobs, snapOrgs
-		m.mu.Unlock()
+	tx := newMemTx(m)
+	if err := fn(tx); err != nil {
 		return err
 	}
-	return nil
-}
-
-func cloneOrgData[V any](src map[string]map[string]map[string]V) map[string]map[string]map[string]V {
-	dst := make(map[string]map[string]map[string]V, len(src))
-	for org, colls := range src {
-		dc := make(map[string]map[string]V, len(colls))
-		for coll, keys := range colls {
-			dc[coll] = maps.Clone(keys) // value slices are immutable; safe to share
-		}
-		dst[org] = dc
-	}
-	return dst
-}
-
-func cloneBlobData(src map[string]map[string][]byte) map[string]map[string][]byte {
-	dst := make(map[string]map[string][]byte, len(src))
-	for org, blobs := range src {
-		dst[org] = maps.Clone(blobs)
-	}
-	return dst
+	return tx.commit()
 }
 
 func (m *memoryBackend) Close() error { return nil }

@@ -38,6 +38,9 @@ func TestPersistsAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := b.CreateOrg("acme"); err != nil {
+		t.Fatal(err)
+	}
 	if err := b.Put("acme", "nodes", "web", []byte(`{"n":1}`), store.Stamp{}); err != nil {
 		t.Fatal(err)
 	}
@@ -209,5 +212,52 @@ func mustExec(t *testing.T, db *sql.DB, q string) {
 	t.Helper()
 	if _, err := db.Exec(q); err != nil {
 		t.Fatalf("exec: %v", err)
+	}
+}
+
+// A write racing DeleteOrg must either land before the sweep (and be swept) or
+// see the org gone and store nothing: under READ COMMITTED a plain EXISTS check
+// would let it slip in between and leave rows behind a deleted org.
+func TestWriteRacingDeleteOrgLeavesNothing(t *testing.T) {
+	b := open(t, testDSN(t))
+	for round := 0; round < 20; round++ {
+		if err := b.CreateOrg("acme"); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for w := 0; w < 8; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				<-start
+				for i := 0; i < 25; i++ {
+					key := string(rune('a'+w)) + string(rune('a'+i))
+					err := b.Put("acme", "nodes", key, []byte(`{}`), store.Stamp{})
+					if err != nil && err != store.ErrOrgNotFound {
+						t.Errorf("Put: %v", err)
+					}
+					if err := b.PutBlob("acme", key, []byte("x")); err != nil && err != store.ErrOrgNotFound {
+						t.Errorf("PutBlob: %v", err)
+					}
+				}
+			}(w)
+		}
+		close(start)
+		time.Sleep(time.Millisecond)
+		if _, err := b.DeleteOrg("acme"); err != nil {
+			t.Fatal(err)
+		}
+		wg.Wait()
+		var objs, blobs int
+		if err := b.db.QueryRow(`SELECT count(*) FROM objects WHERE org='acme'`).Scan(&objs); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.db.QueryRow(`SELECT count(*) FROM blobs WHERE org='acme'`).Scan(&blobs); err != nil {
+			t.Fatal(err)
+		}
+		if objs != 0 || blobs != 0 {
+			t.Fatalf("round %d: %d objects and %d blobs left behind a deleted org", round, objs, blobs)
+		}
 	}
 }

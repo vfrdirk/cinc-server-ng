@@ -27,8 +27,9 @@ func (a *API) registerAssociationRoutes(mux *recordingMux) {
 // orgViewAllowed reports whether the request's actor may view this org's
 // membership. With no actor (auth disabled / API-layer) everything is allowed;
 // the bootstrap superuser always may; otherwise the actor must currently be a
-// member of the org. A non-member — for example a user who was removed — is
-// refused with 403, matching Chef Infra Server.
+// member of the org. Under ACL enforcement the org membership gate
+// (org_membership_gate.go) has already refused a non-member with erchef's
+// message; this covers authentication without enforcement.
 func (a *API) orgViewAllowed(w http.ResponseWriter, r *http.Request, org *store.Org) bool {
 	actor, ok := actorFromContext(r.Context())
 	if !ok || actor.IsGlobalAdmin {
@@ -92,8 +93,8 @@ func (a *API) associateUser(w http.ResponseWriter, r *http.Request) {
 	// Shared, from the existence check through the membership row, so a
 	// concurrent delete of the user cannot run in between and leave the row
 	// behind (see groupmembers.go).
-	a.membership.RLock()
-	defer a.membership.RUnlock()
+	unlock := a.membership.RLock(org.Name())
+	defer unlock()
 	// The user must exist globally before it can be associated.
 	if _, ok, err := a.store.Global().Get("users", username); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -161,8 +162,8 @@ func (a *API) disassociateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	user := r.PathValue("user")
 	// A revocation (see groupmembers.go).
-	a.membership.Lock()
-	defer a.membership.Unlock()
+	unlock := a.membership.Lock(org.Name())
+	defer unlock()
 	if _, ok, err := org.Get(assocColl, user); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -184,14 +185,22 @@ func (a *API) disassociateUser(w http.ResponseWriter, r *http.Request) {
 			" from this organization's admins group before removing him or her from the organization.")
 		return
 	}
+	// An invitation still pending for the user (one sent before a superuser
+	// associated it directly) goes first: accepting it later would bring back
+	// the user just removed. Removed before the association, a failure
+	// part-way leaves a member that the delete can simply retry.
+	if _, _, err := org.Delete(assocReqColl, inviteID(user, org.Name())); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if _, _, err := org.Delete(assocColl, user); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	// Association added the user to the org's "users" group, which the default
-	// ACL grants CRUD on the org's objects. Leaving that membership behind would
-	// make removal cosmetic: the membership endpoints would refuse the user while
-	// every object permission the group carries stayed live.
+	// ACL grants CRUD on the org's objects. The membership gate refuses the user
+	// while it is out of the org, but leaving the groups behind would hand every
+	// permission they carry back the moment the user is invited again.
 	if err := removeActorFromAllGroups(org, memberUsers, user); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -226,4 +235,20 @@ func (a *API) listUserOrgs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// joinOrgAsAdmin makes the global user a member of org and adds it to the org's
+// users and admins groups, as an association followed by an admin's group edit
+// would. Each write is idempotent. The caller has checked the user exists and,
+// while requests may be running, holds API.membership shared.
+func joinOrgAsAdmin(org *store.Org, user string) error {
+	if err := org.Put(assocColl, user, mustEncode(map[string]any{"username": user})); err != nil {
+		return err
+	}
+	for _, g := range []string{"users", "admins"} {
+		if err := addUserToOrgGroup(org, g, user); err != nil {
+			return err
+		}
+	}
+	return nil
 }

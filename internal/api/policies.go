@@ -198,15 +198,26 @@ func (a *API) createPolicyRevision(w http.ResponseWriter, r *http.Request) {
 	if org == nil {
 		return
 	}
-	raw, revID, err := decodeRevision(r, r.PathValue("name"))
+	name := r.PathValue("name")
+	raw, revID, err := decodeRevision(r, name)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := org.Create(policyRevColl(r.PathValue("name")), revID, raw); errors.Is(err, store.ErrConflict) {
+	// The first revision creates the policy.
+	isNew, err := a.isNewObject(org, "policies", name)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := org.Create(policyRevColl(name), revID, raw); errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "Policy revision already exists")
 		return
 	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := a.grantCreatorIfNew(r, org, "policies", name, isNew); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -231,6 +242,18 @@ func (a *API) deletePolicyRevision(w http.ResponseWriter, r *http.Request) {
 	if err := removePolicyFromGroups(org, name, rev); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	// A policy exists only while it has revisions; with its last one gone, its
+	// ACL goes too, or the next policy created under the name would inherit it
+	// (as deleteVersionedACL does for a cookbook's last version).
+	if revs, err := org.Keys(policyRevColl(name)); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	} else if len(revs) == 0 {
+		if err := deleteACL(org, "policies", name); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	writeRaw(w, http.StatusOK, raw)
 }
@@ -394,7 +417,24 @@ func (a *API) putGroupPolicy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := org.Put(policyRevColl(policy), revID, raw); err != nil {
+	// A push may create the policy, the group or both, and each new one takes
+	// its container's ACL (oc_chef_wm_policy_group_policy_rev).
+	newPolicy, err := a.isNewObject(org, "policies", policy)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// A revision is immutable once stored. Pushing a revision_id that already
+	// exists (promoting it to another group) links the group to the stored
+	// revision and ignores the body's copy, as erchef's
+	// ensure_policy_revision_exists does; overwriting it would change what
+	// every other group deploying that revision serves. The response still
+	// echoes the request body, as erchef's does.
+	if err := org.Create(policyRevColl(policy), revID, raw); err != nil && !errors.Is(err, store.ErrConflict) {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := a.grantCreatorIfNew(r, org, "policies", policy, newPolicy); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -410,6 +450,10 @@ func (a *API) putGroupPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	g.Policies[policy] = groupPolicy{RevisionID: revID}
 	if err := saveGroup(org, groupName, g); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := a.grantCreatorIfNew(r, org, policyGroupsColl, groupName, !ok); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

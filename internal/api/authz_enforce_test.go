@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -139,14 +140,15 @@ func TestActorAllowedViaGroupDefaultACL(t *testing.T) {
 	if allowed {
 		t.Fatal("stranger is in no group and should be denied")
 	}
-	// Default ACL does not grant create to clients.
+	// An object with no stored ACL reports its container's: the roles
+	// container gives clients read and nothing else.
 	putGroup(t, org, "clients", nil, []string{"node1"}, nil)
-	allowed, err = actorAllowed(org, Actor{Name: "node1", IsClient: true}, "nodes", "web01", "create")
+	allowed, err = actorAllowed(org, Actor{Name: "node1", IsClient: true}, "roles", "web", "update")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if allowed {
-		t.Fatal("clients are not granted create by the default ACL")
+		t.Fatal("clients are not granted update by the roles container's ACL")
 	}
 }
 
@@ -159,10 +161,10 @@ func TestClassifyRequest(t *testing.T) {
 		{"GET", "/organizations/acme/nodes", &authzCheck{aclType: "containers", aclName: "nodes", perm: "read"}},
 		{"POST", "/organizations/acme/nodes", &authzCheck{aclType: "containers", aclName: "nodes", perm: "create"}},
 		// Generic object item: object ACL governs, existence checked first.
-		{"GET", "/organizations/acme/nodes/web01", &authzCheck{aclType: "nodes", aclName: "web01", perm: "read", existColl: "nodes", existKey: "web01", existMsg: "Cannot find nodes web01"}},
-		{"HEAD", "/organizations/acme/nodes/web01", &authzCheck{aclType: "nodes", aclName: "web01", perm: "read", existColl: "nodes", existKey: "web01", existMsg: "Cannot find nodes web01"}},
-		{"PUT", "/organizations/acme/roles/web", &authzCheck{aclType: "roles", aclName: "web", perm: "update", existColl: "roles", existKey: "web", existMsg: "Cannot find roles web"}},
-		{"DELETE", "/organizations/acme/environments/prod", &authzCheck{aclType: "environments", aclName: "prod", perm: "delete", existColl: "environments", existKey: "prod", existMsg: "Cannot find environments prod"}},
+		{"GET", "/organizations/acme/nodes/web01", &authzCheck{aclType: "nodes", aclName: "web01", perm: "read", existColl: "nodes", existKey: "web01", existMsg: "node 'web01' not found"}},
+		{"HEAD", "/organizations/acme/nodes/web01", &authzCheck{aclType: "nodes", aclName: "web01", perm: "read", existColl: "nodes", existKey: "web01", existMsg: "node 'web01' not found"}},
+		{"PUT", "/organizations/acme/roles/web", &authzCheck{aclType: "roles", aclName: "web", perm: "update", existColl: "roles", existKey: "web", existMsg: "Cannot load role web"}},
+		{"DELETE", "/organizations/acme/environments/prod", &authzCheck{aclType: "environments", aclName: "prod", perm: "delete", existColl: "environments", existKey: "prod", existMsg: "Cannot load environment prod"}},
 		// _acl endpoints require grant on the target object, and the object must exist first.
 		{"GET", "/organizations/acme/nodes/web01/_acl", &authzCheck{aclType: "nodes", aclName: "web01", perm: "grant", aclEndpoint: true}},
 		{"PUT", "/organizations/acme/nodes/web01/_acl/grant", &authzCheck{aclType: "nodes", aclName: "web01", perm: "grant", aclEndpoint: true}},
@@ -177,19 +179,25 @@ func TestClassifyRequest(t *testing.T) {
 		// Data bags: container governs the collection; the bag ACL governs items.
 		{"GET", "/organizations/acme/data", &authzCheck{aclType: "containers", aclName: "data", perm: "read"}},
 		{"POST", "/organizations/acme/data", &authzCheck{aclType: "containers", aclName: "data", perm: "create"}},
-		{"GET", "/organizations/acme/data/secrets", &authzCheck{aclType: "data", aclName: "secrets", perm: "read", existColl: "data_bags", existKey: "secrets", existMsg: "Cannot find data bag secrets"}},
-		{"POST", "/organizations/acme/data/secrets", &authzCheck{aclType: "data", aclName: "secrets", perm: "update", existColl: "data_bags", existKey: "secrets", existMsg: "Cannot find data bag secrets"}},
-		{"DELETE", "/organizations/acme/data/secrets", &authzCheck{aclType: "data", aclName: "secrets", perm: "delete", existColl: "data_bags", existKey: "secrets", existMsg: "Cannot find data bag secrets"}},
-		{"PUT", "/organizations/acme/data/secrets/item1", &authzCheck{aclType: "data", aclName: "secrets", perm: "update", existColl: "data_bags", existKey: "secrets", existMsg: "Cannot find data bag secrets"}},
+		{"GET", "/organizations/acme/data/secrets", &authzCheck{aclType: "data", aclName: "secrets", perm: "read", existColl: "data_bags", existKey: "secrets", existMsg: "Cannot load data bag secrets"}},
+		{"POST", "/organizations/acme/data/secrets", &authzCheck{aclType: "data", aclName: "secrets", perm: "update", existColl: "data_bags", existKey: "secrets", existMsg: "No data bag 'secrets' could be found. Please create this data bag before adding items to it."}},
+		{"DELETE", "/organizations/acme/data/secrets", &authzCheck{aclType: "data", aclName: "secrets", perm: "delete", existColl: "data_bags", existKey: "secrets", existMsg: "Cannot load data bag secrets"}},
+		{"PUT", "/organizations/acme/data/secrets/item1", &authzCheck{aclType: "data", aclName: "secrets", perm: "update", existColl: "data_bags", existKey: "secrets", existMsg: "Cannot load data bag item item1 for data bag secrets"}},
 		// Cookbooks: versioned; the cookbook object ACL governs versions.
 		{"GET", "/organizations/acme/cookbooks", &authzCheck{aclType: "containers", aclName: "cookbooks", perm: "read"}},
+		// Both halves of the sandbox handshake need create on the sandboxes
+		// container (chef_wm_sandboxes, chef_wm_named_sandbox).
+		{"POST", "/organizations/acme/sandboxes", &authzCheck{aclType: "containers", aclName: "sandboxes", perm: "create"}},
+		{"PUT", "/organizations/acme/sandboxes/abc", &authzCheck{aclType: "containers", aclName: "sandboxes", perm: "create"}},
 		{"GET", "/organizations/acme/cookbooks/apache2", &authzCheck{aclType: "cookbooks", aclName: "apache2", perm: "read"}},
 		{"GET", "/organizations/acme/cookbooks/apache2/1.0.0", &authzCheck{aclType: "cookbooks", aclName: "apache2", perm: "read"}},
-		{"PUT", "/organizations/acme/cookbooks/apache2/1.0.0", &authzCheck{aclType: "cookbooks", aclName: "apache2", perm: "update"}},
+		// A PUT creates the cookbook when it has no version yet.
+		{"PUT", "/organizations/acme/cookbooks/apache2/1.0.0", &authzCheck{aclType: "cookbooks", aclName: "apache2", perm: "update", createIn: "cookbooks"}},
 		{"DELETE", "/organizations/acme/cookbooks/apache2/1.0.0", &authzCheck{aclType: "cookbooks", aclName: "apache2", perm: "delete"}},
 		// Cookbook pseudo-endpoints fall back to the container.
 		{"GET", "/organizations/acme/cookbooks/_latest", &authzCheck{aclType: "containers", aclName: "cookbooks", perm: "read"}},
-		{"PUT", "/organizations/acme/cookbook_artifacts/foo/abc123", &authzCheck{aclType: "cookbook_artifacts", aclName: "foo", perm: "update"}},
+		// Every new artifact identifier is a creation.
+		{"PUT", "/organizations/acme/cookbook_artifacts/foo/abc123", &authzCheck{aclType: "cookbook_artifacts", aclName: "foo", perm: "update", createIn: "cookbook_artifacts", versionKey: "abc123"}},
 		// Global users collection: the superuser and server-admins (list/create).
 		{"GET", "/users", &authzCheck{superuserOnly: true, perm: "read", serverAdmins: true}},
 		{"POST", "/users", &authzCheck{superuserOnly: true, perm: "create", serverAdmins: true}},
@@ -207,7 +215,7 @@ func TestClassifyRequest(t *testing.T) {
 		// An actor's keys are its credential, so they are gated like the actor.
 		{"GET", "/users/bob/keys", &authzCheck{superuserOnly: true, perm: "read", allowSelf: "bob", serverAdmins: true, serverAdminTarget: "bob"}},
 		// Provisioning an org is server-level; listing them stays open.
-		{"POST", "/organizations", &authzCheck{superuserOnly: true, perm: "create"}},
+		{"POST", "/organizations", &authzCheck{superuserOnly: true, perm: "create", serverAdmins: true}},
 		// cinc-server-ng's own administration routes are the superuser's
 		// alone, reads included (server-admins membership names who manages
 		// every account).
@@ -217,10 +225,34 @@ func TestClassifyRequest(t *testing.T) {
 		{"POST", "/_cinc/anything", &authzCheck{superuserOnly: true, perm: "update"}},
 		// Policy sub-resources collapse onto the policy object's ACL.
 		{"GET", "/organizations/acme/policies/app/revisions/1.0.0", &authzCheck{aclType: "policies", aclName: "app", perm: "read"}},
+		// Routes nested under an environment or a role, and the universe,
+		// are checked as the erchef resource serving each does.
+		{"POST", "/organizations/acme/environments/prod/cookbook_versions", &authzCheck{aclType: "containers", aclName: "cookbooks", perm: "read",
+			existColl: "environments", existKey: "prod", existMsg: "Cannot find environment prod",
+			also: &authzCheck{aclType: "environments", aclName: "prod", perm: "read"}}},
+		{"GET", "/organizations/acme/environments/prod/cookbooks", &authzCheck{aclType: "environments", aclName: "prod", perm: "read",
+			existColl: "environments", existKey: "prod", existMsg: "Cannot find environment prod"}},
+		{"GET", "/organizations/acme/environments/prod/cookbooks/apache2", &authzCheck{aclType: "environments", aclName: "prod", perm: "read",
+			existColl: "environments", existKey: "prod", existMsg: "Cannot find environment prod",
+			alsoExist: []existence{{"cookbooks", "apache2", "Cannot find a cookbook named apache2"}}}},
+		{"GET", "/organizations/acme/environments/prod/recipes", &authzCheck{aclType: "environments", aclName: "prod", perm: "read",
+			existColl: "environments", existKey: "prod", existMsg: "Cannot find environment prod"}},
+		{"GET", "/organizations/acme/environments/prod/nodes", &authzCheck{aclType: "containers", aclName: "nodes", perm: "read"}},
+		{"GET", "/organizations/acme/environments/prod/roles/web", &authzCheck{aclType: "roles", aclName: "web", perm: "read",
+			existColl: "roles", existKey: "web", existMsg: "Cannot find role web",
+			alsoExist: []existence{{"environments", "prod", "Cannot find environment prod"}}}},
+		{"GET", "/organizations/acme/roles/web/environments/prod", &authzCheck{aclType: "roles", aclName: "web", perm: "read",
+			existColl: "roles", existKey: "web", existMsg: "Cannot find role web",
+			alsoExist: []existence{{"environments", "prod", "Cannot find environment prod"}}}},
+		{"GET", "/organizations/acme/roles/web/environments", &authzCheck{aclType: "roles", aclName: "web", perm: "read",
+			existColl: "roles", existKey: "web", existMsg: "Cannot find role web"}},
+		{"GET", "/organizations/acme/universe", &authzCheck{aclType: "containers", aclName: "cookbooks", perm: "read"}},
+		// Methods these routes don't serve stay unclassified, keeping their 405.
+		{"PUT", "/organizations/acme/environments/prod/cookbooks", nil},
+		{"GET", "/organizations/acme/environments/prod/cookbook_versions", nil},
 		// Unclassified: allow-through (no ACL restrictions or out of scope).
 		{"GET", "/organizations/acme/search/node", nil},
 		{"GET", "/organizations/acme/sandboxes", nil},
-		{"GET", "/organizations", nil},
 	}
 	for _, c := range cases {
 		got, ok := classifyRequest(c.method, c.path)
@@ -234,7 +266,7 @@ func TestClassifyRequest(t *testing.T) {
 			t.Errorf("%s %s: allow-through, want %+v", c.method, c.path, *c.want)
 			continue
 		}
-		if *got != *c.want {
+		if !reflect.DeepEqual(*got, *c.want) {
 			t.Errorf("%s %s:\n got %+v\nwant %+v", c.method, c.path, *got, *c.want)
 		}
 	}
@@ -253,7 +285,21 @@ func enforcingHandler(t *testing.T) (http.Handler, *store.Store) {
 	if err := org.Put("nodes", "web01", []byte(`{"name":"web01"}`)); err != nil {
 		t.Fatal(err)
 	}
+	// The users these tests hold to ACLs are org members, in no group: a
+	// non-member is refused before any ACL is read (org_membership_gate.go).
+	associate(t, org, "stranger", "alice", "editor", "granter")
 	return New(st, WithACLEnforcement(true)).Handler(), st
+}
+
+// associate makes users members of org, as accepting an invitation does,
+// without adding them to any group.
+func associate(t *testing.T, org *store.Org, users ...string) {
+	t.Helper()
+	for _, u := range users {
+		if err := org.Put(assocColl, u, mustEncode(map[string]any{"username": u})); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // authzReq sends a request through h as actor and returns status and body.

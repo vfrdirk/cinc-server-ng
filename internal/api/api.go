@@ -5,12 +5,14 @@
 package api
 
 import (
+	"crypto/rsa"
 	"net/http"
+	"net/url"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/cinc-project/cinc-server-ng/internal/auth"
 	"github.com/cinc-project/cinc-server-ng/internal/store"
 )
 
@@ -32,6 +34,9 @@ type API struct {
 	// groups memoizes the reverse index of group membership, rebuilt only when
 	// the store reports that groups changed.
 	groups *groupIndexCache
+	// refs indexes which ACLs and groups name each actor and group, for
+	// renames (see refindex.go).
+	refs *refIndexCache
 	// searchIdx holds the inverted index for each searched collection, built on
 	// first use and kept current from the store's write stream.
 	searchIdx *searchIndexes
@@ -52,9 +57,21 @@ type API struct {
 	// now is the clock that decides whether an actor's key has expired.
 	// Defaults to time.Now.
 	now func() time.Time
+	// generateKey makes the key pairs the keys API hands out. Defaults to
+	// auth.GenerateKey.
+	generateKey func() (*rsa.PrivateKey, error)
+	// keygenSlots bounds how many key pairs are generated at once, server
+	// wide; see newKey.
+	keygenSlots chan struct{}
+	// afterAuthorize, when set, runs once a request has passed authorization
+	// and before its handler: a test seam for what changes in between.
+	afterAuthorize func(*http.Request)
 	// membership orders group-membership changes against revocations; see
 	// groupmembers.go.
-	membership sync.RWMutex
+	membership membershipLock
+	// blobRefs orders blob GC against the handlers that come to depend on a
+	// stored blob; see blobrefs.go.
+	blobRefs blobRefLocks
 }
 
 // Option configures an API at construction time.
@@ -96,8 +113,12 @@ func New(st *store.Store, opts ...Option) *API {
 		store:     st,
 		search:    newSearchCache(),
 		groups:    newGroupIndexCache(),
+		refs:      newRefIndexCache(),
 		searchIdx: newSearchIndexes(),
 		now:       time.Now,
+
+		generateKey: auth.GenerateKey,
+		keygenSlots: make(chan struct{}, keygenConcurrency()),
 	}
 	for _, opt := range opts {
 		opt(a)
@@ -108,6 +129,7 @@ func New(st *store.Store, opts ...Option) *API {
 	// Keep the derived indexes current as data changes beneath us.
 	st.Watch(a.searchIdx.observe)
 	st.Watch(a.groups.observe)
+	st.Watch(a.refs.observe)
 	return a
 }
 
@@ -147,43 +169,57 @@ func (a *API) Handler() http.Handler {
 	if a.enforceACL {
 		h = a.authzMiddleware(h)
 	}
-	h = withoutTrailingSlash(withAPIVersion(h))
+	h = WithoutTrailingSlash(WithAPIVersion(h))
 	if a.externalURL != "" {
 		h = withExternalURL(a.externalURL, h)
 	}
 	return h
 }
 
-// withoutTrailingSlash routes "/users/" as "/users", as Chef Infra Server does
+// WithoutTrailingSlash routes "/users/" as "/users", as Chef Infra Server does
 // (webmachine matches path tokens, so a trailing slash is not one), and real
-// clients rely on it: knife user create posts to "/users/". It is the
-// outermost layer on purpose: authorization classifies requests by path, and
-// an unrecognized read is allowed through, so a slash that survived to that
-// point could make "/nodes/web01/" skip its ACL check and then route anyway.
-func withoutTrailingSlash(next http.Handler) http.Handler {
+// clients rely on it: knife user create posts to "/users/". Authorization
+// classifies requests by path, and an unrecognized read is allowed through, so
+// a slash that survived to that point could make "/nodes/web01/" skip its ACL
+// check and then route anyway. The server applies it ahead of authentication
+// too, so that every layer decides on the one path the router routes.
+//
+// The slashes are trimmed from the escaped path, as received, and the decoded
+// path is derived from what is left: an escaped slash (%2F) is part of a name,
+// not a separator, and stays. Trimming the decoded path instead would drop
+// the slash a trailing %2F decodes to while RawPath kept it; url.URL then
+// discards RawPath as stale and re-encodes Path, turning "file_store%2Fx%2F"
+// into the two segments "file_store/x" after the auth layer had judged it one.
+func WithoutTrailingSlash(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p := r.URL.Path
-		if len(p) <= 1 || !strings.HasSuffix(p, "/") {
+		escaped := r.URL.EscapedPath()
+		if len(escaped) <= 1 || !strings.HasSuffix(escaped, "/") {
 			next.ServeHTTP(w, r)
 			return
 		}
+		trimmed := strings.TrimRight(escaped, "/")
+		if trimmed == "" {
+			trimmed = "/"
+		}
+		decoded, err := url.PathUnescape(trimmed)
+		if err != nil {
+			// EscapedPath only returns a valid encoding; this is unreachable.
+			writeError(w, http.StatusBadRequest, "invalid request path")
+			return
+		}
 		r = r.Clone(r.Context())
-		r.URL.Path = strings.TrimRight(p, "/")
-		if r.URL.Path == "" {
-			r.URL.Path = "/"
-		}
-		if r.URL.RawPath != "" {
-			r.URL.RawPath = strings.TrimRight(r.URL.RawPath, "/")
-		}
+		r.URL.Path = decoded
+		r.URL.RawPath = trimmed
 		next.ServeHTTP(w, r)
 	})
 }
 
 // org resolves the {org} path value to its store, writing a 404 and returning
-// nil if it does not exist.
+// nil if it does not exist. Under enforcement that is the answer authorization
+// had (org_resolution.go), not a fresh lookup.
 func (a *API) org(w http.ResponseWriter, r *http.Request) *store.Org {
 	name := r.PathValue("org")
-	org, ok, err := a.store.Org(name)
+	_, org, ok, err := a.lookupOrg(r, name)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return nil

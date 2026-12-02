@@ -90,28 +90,59 @@ pipelines stay friction-free. To exercise authorization-dependent behavior
 (requests a real server answers with `403 Forbidden`), set
 `Options{EnforceACL: true}`. (The standalone `cinc-server-ng` binary takes the
 opposite, production-leaning default: it **enforces** unless told otherwise; see
-"Use as a binary".) Enforcement matches a real Chef Infra Server: the creator of
-an object is granted full control of it, a registered client joins the org's
-`clients` group and can create and manage its own node, and the standard
-chef-client bootstrap works end to end. The default groups and the ACLs on each
-container, group and the org itself follow erchef's org creation policy (so a
+"Use as a binary".) Enforcement matches a real Chef Infra Server: a new object
+of any kind (node, role, environment, client, data bag, cookbook, cookbook
+artifact, policy, policy group or group) starts from its container's ACL (so
+narrowing a container narrows what is created in it afterwards), its creator
+is granted full control of it (except a validator, which holds nothing on the
+clients it registers and cannot create another validator; unlike Chef Infra
+Server, only an org admin or the superuser may change a client's `validator`
+flag, and `<org>-validator` counts as a validator whatever its flag), a new container
+holds only its creator, a new group starts with no members (they are added
+with a `PUT`), a registered client holds its own record and keys, joins the
+org's `clients` group and can create and manage its own node, and the
+standard chef-client bootstrap works end to end. The default groups and the
+ACLs on each container, group and the org itself follow erchef's org creation policy (so a
 plain client can read the nodes, roles, environments, cookbooks, data bags and
-policies it converges from, but not list the org's clients or groups). It
+policies it converges from, but not list the org's clients or groups). Making
+a new object of any kind, including a new cookbook, cookbook artifact, policy
+or policy group, takes create on its container, and pushing, reading or
+removing a policy in a group is checked on both the policy and the group. Uploading cookbook files (creating
+and committing a sandbox) takes create on the `sandboxes` container, which by
+default only admins and users hold, so a client (the validator included)
+cannot store files. Unlike Chef Infra Server, only the superuser may delete one
+of the default containers (`clients`, `nodes`, `cookbooks`, ...), whose ACLs
+every create in the org is checked against; containers created with
+`POST /containers` delete as before. Also unlike Chef Infra Server, the search
+index list (`GET /organizations/<org>/search`) names the org's data bags only
+to an actor that may list them with `GET /data` (read on the `data`
+container). Objects loaded from a chef-repo or state directory, or
+stored by an older version without such an ACL, are given it at startup. A user
+who is not a member of the org (never invited, or removed from it) is refused
+every request under `/organizations/<org>` with `403`, whatever ACLs or groups
+still name them; clients and the superuser are exempt. It
 resolves actor membership through nested groups, and checks
-authentication → existence → authorization in that order (so a missing object
-reports `404`, not `403`). Enforcement covers the
+authentication → org membership → existence → authorization in that order (so
+a missing object reports `404` to a member, not `403`). Enforcement covers the
 org-scoped object endpoints (nodes, roles, data bags, cookbooks, groups,
 containers, …), the org's own ACL (`/organizations/<org>/organizations/_acl`,
 erchef's path), and the global actor endpoints: the
 `/users` collection is superuser-only (a user may still read or update its own
 record), and `/users/<name>/_acl` is governed by the grant permission on that
-user. The bootstrap admin is a superuser and bypasses ACLs, mirroring Chef's
+user. Listing every organization (`GET /organizations`) is for the superuser,
+as on Chef (and for server-admins, below); any other user lists its own with
+`GET /users/<name>/organizations`. The bootstrap admin is a superuser and bypasses ACLs, mirroring Chef's
 `pivotal`.
 
 Members of the global `server-admins` group hold what Chef Infra Server grants
 it: they may list and create users, and read, update and delete any user that
-is not a superuser, including its keys. They get nothing more: no user `_acl`
-access, no organization access, and no way to set a user's superuser flag.
+is not a superuser, including its keys. Going beyond Chef Infra Server (where
+only the superuser can), they may also list every organization and create
+organizations with `POST /organizations`, and the creator becomes a member of the new org and of
+its `users` and `admins` groups, so it can run the org and invite others
+without the superuser's key. (An org the superuser creates gets no such member,
+as on Chef.) They get nothing more: no user `_acl` access, no access to an
+organization they did not create, and no way to set a user's superuser flag.
 Chef manages membership with `chef-server-ctl grant-server-admin-permissions`;
 here the superuser uses `/_cinc/server_admins`, a cinc-server-ng route with no
 Chef equivalent (for example `knife raw -m PUT /_cinc/server_admins/alice`).
@@ -128,6 +159,15 @@ separate actors: a request authenticates as whichever one's key verifies, a
 grant to one never applies to the other, and a merged-form `PUT` naming a client
 that is also a member user is refused with `422` until the split form says which.
 ACLs stored by older versions are converted to this typed form at startup.
+A `PUT` whose body names a client, user or group other than its path renames
+it, answering `201` with a `Location` (`409` if the name is taken), as erchef
+does; an organization cannot be renamed. Unlike Chef Infra Server, the org's
+default groups and its `<org>-validator` client cannot be renamed either
+(`400`), since cinc-server-ng finds them by name. The renamed object keeps its ACL, its
+group memberships and every ACL entry naming it (and a user its keys, org
+memberships and invitations), and the old name keeps nothing, so an object
+later created under it starts fresh. As on Chef Infra Server, a renamed client
+loses its default key until one is added.
 
 ## Use as a binary
 
@@ -145,6 +185,43 @@ actor is allowed. Pass `--no-auth` to disable signature verification entirely
 for `--no-auth` together with an explicit `--enforce-acls` is a contradiction and
 errors out.
 
+Request bodies are capped as on Chef Infra Server, and one over its cap gets a
+`413`. `--max-request-size` (default `2000000` bytes, the packaged
+`opscode_erchef['max_request_size']`) caps API requests; `--max-file-size`
+(default 250 MiB, nginx's `client_max_body_size` there) caps cookbook files
+uploaded to the file store. A negative value removes a cap. The server checks
+a request's signing headers, clock skew, declared length and actor before it
+reads the body, so a request it refuses from its headers costs no body read.
+A body must also arrive in time: `--body-timeout` (default `2m`) is the most an
+API request body may take, and the longest a cookbook file upload may go
+without sending data. `--max-connections` (default no limit) caps the
+connections held open at once. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+A fresh server has only the key-based superuser (`pivotal`), so nobody can log
+in to a web console such as
+[cinc-console](https://github.com/cinc-project/cinc-console), which signs users
+in with a password. `--bootstrap-user` creates that first human admin at
+startup: a password user in the global `server-admins` group and a member and
+admin (`users` and `admins` groups) of every `--orgs` org. The password comes
+from `--bootstrap-password-file` (one trailing newline is dropped) or the
+`CINC_SERVER_NG_BOOTSTRAP_PASSWORD` environment variable, never from a flag, so
+it stays off the command line. `--bootstrap-email` sets the user's email
+(default `<user>@localhost.localdomain`). A one-command production start:
+
+```sh
+cinc-server-ng --storage sqlite --db /data/cinc.db --orgs myorg \
+  --webui-key webui_pub.pem --key-out /data/pivotal.pem \
+  --bootstrap-user alice --bootstrap-password-file /run/secrets/alice
+```
+
+`--key-out` is still how you get `pivotal`'s key. On a restart against the same
+database the user is left as it is (its password and profile may have been
+changed since), and only its memberships are ensured, including in any org newly
+added to `--orgs`. `--init` applies it too, so a pre-baked database can ship with
+its console admin. The memberships go only to the user the bootstrap created: if
+that user was deleted or renamed and someone else has since taken the name, the
+server starts without granting them anything and prints a warning.
+
 Pass `--repo ./chef-repo` to preload an on-disk chef-repo (its `nodes/`,
 `roles/`, `environments/`, `clients/`, `policies/`, `policy_groups/`,
 `data_bags/`, and `cookbooks/`) into the first org at startup, mirroring
@@ -152,7 +229,9 @@ Pass `--repo ./chef-repo` to preload an on-disk chef-repo (its `nodes/`,
 `<name>-<revision>.json`); each loads as a policy revision keyed by its
 `revision_id`, and `policy_groups/<group>.json` pins policies to a group.
 Cookbook directories are checksummed into the blob store and served with a
-synthesized manifest.
+synthesized manifest. As with `knife upload`, directories at a cookbook's root
+whose names begin with a dot (`.git`, `.kitchen`) are left out, as are paths
+matched by the nearest `chefignore` at or above the cookbook directory.
 
 ## Persistence and storage
 
@@ -188,6 +267,16 @@ order of magnitude in tail latency (p99 5.06ms → 488µs on a 16-writer
 workload). It costs a few microseconds on a write that finds no batch to join,
 so a lone serialized writer (a CI fixture doing one thing at a time) can turn
 it off with `--sqlite-group-commit=false`.
+
+**Unused cookbook files expire.** A sandbox (the handshake a client uploads
+cookbook files through) expires two hours after it was created or, once
+committed, two hours after the commit. Every ten minutes the server deletes
+expired sandboxes and the files they announced that no cookbook or cookbook
+artifact references and no open sandbox still names. Unlike Chef Infra Server,
+which keeps such files (and uncommitted sandboxes) indefinitely, this means a
+file uploaded and never used does not hold memory or disk for good, and
+committing an expired sandbox answers `404`. `knife` and `chef` upload, commit
+and write the manifest in one run, so they are unaffected.
 
 The storage layer is pluggable behind a small `store.Backend` interface
 (`(org, collection, key) → bytes` plus a blob store), which both SQLite and
@@ -420,6 +509,17 @@ Anything left over is either a bug or an accepted deviation recorded in
 compatibility statement.** "100% compatible" is not a claim anyone can check;
 "here are the ways we differ, and why each is acceptable" is, and an
 unexplained difference fails the run, so the list only grows deliberately.
+
+One deviation is a security choice rather than a limitation: **every failed
+authentication gets the same 401 body.** Chef Infra Server answers a request
+naming an unknown user or client with "Failed to authenticate as '<name>'..."
+but a bad signature from a real one with "Invalid signature for user or client
+'<name>'", so anyone who can reach it, holding no credential, can list which
+user and node names exist. cinc-server-ng answers both (and an actor whose keys
+have all expired, and a failed web-UI request) with the first message, which
+echoes only the name the caller sent, and logs the specific reason on the
+server. Clients act on the 401 status, not the text, so nothing that works
+against Chef Infra Server stops working.
 
 ## Development
 
